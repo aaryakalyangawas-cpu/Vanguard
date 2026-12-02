@@ -43,6 +43,7 @@ import {
   WeaponId,
 } from '../game/types';
 import { WEAPON_CATEGORIES, WEAPON_ORDER, WEAPONS } from '../game/weapons';
+import { pokiService } from '../services/pokiSdk';
 import { ScoreboardModal } from './ScoreboardModal';
 import { WeaponArtwork } from './WeaponArtwork';
 
@@ -61,8 +62,12 @@ interface GameMenusProps {
   onOpenAccount: () => void;
   onOpenAndroidApp: () => void;
   isAppInstalled?: boolean;
+  onWatchRewardedAd: () => void;
+  bonusAirstrikes: number;
+  adBusy: boolean;
+  adStatusMessage: string | null;
   onUpdateConfig: (next: Partial<MatchConfig>) => void;
-  onStartMatch: () => void;
+  onStartMatch: (override?: Partial<MatchConfig>, showCommercialBreak?: boolean) => void;
   onResumeMatch: () => void;
   onReturnToLobby: () => void;
 }
@@ -124,6 +129,10 @@ export const GameMenus: React.FC<GameMenusProps> = ({
   onOpenAccount,
   onOpenAndroidApp,
   isAppInstalled,
+  onWatchRewardedAd,
+  bonusAirstrikes,
+  adBusy,
+  adStatusMessage,
   onUpdateConfig,
   onStartMatch,
   onResumeMatch,
@@ -138,6 +147,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
   const [weaponQuery, setWeaponQuery] = useState('');
   const [rooms, setRooms] = useState<MultiplayerRoomSummary[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
 
   const dragPointerRef = useRef<{ id: number; x: number; y: number } | null>(null);
 
@@ -338,7 +348,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onStartMatch}
+                onClick={() => onStartMatch()}
                 className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
@@ -450,7 +460,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
 
               <button
                 type="button"
-                onClick={onStartMatch}
+                onClick={() => onStartMatch()}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs sm:text-sm transition-colors whitespace-nowrap shrink-0 shadow-lg cursor-pointer"
               >
                 <Play className="w-3.5 h-3.5 fill-current" />
@@ -733,9 +743,14 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                             value={config.roomId}
                             onChange={(e) =>
                               onUpdateConfig({
-                                roomId: e.target.value.replace(/[^a-zA-Z0-9_-]/g, '') || 'alpha-1',
+                                roomId: e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''),
                               })
                             }
+                            onBlur={() => {
+                              if (!config.roomId.trim()) {
+                                onUpdateConfig({ roomId: 'alpha-1' });
+                              }
+                            }}
                             placeholder="Room ID"
                             className="flex-1 min-w-0 px-2 py-1 rounded bg-[#121824] border border-slate-700 text-xs font-mono text-white"
                           />
@@ -914,9 +929,35 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                         <span>G Frag</span>
                       </div>
 
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={adBusy}
+                          onClick={onWatchRewardedAd}
+                          className={`flex-1 min-w-[180px] flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
+                            bonusAirstrikes > 0
+                              ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
+                              : 'bg-[#0d121c] hover:bg-slate-800 border-cyan-500/45 text-cyan-300'
+                          }`}
+                        >
+                          <Flame className="w-3.5 h-3.5" />
+                          {adBusy
+                            ? 'Loading Poki Ad...'
+                            : bonusAirstrikes > 0
+                            ? `Poki Bonus Ready (+${bonusAirstrikes} Airstrikes)`
+                            : 'Watch Ad · +2 Bonus Airstrikes'}
+                        </button>
+                      </div>
+
+                      {adStatusMessage && (
+                        <div className="text-[11px] font-mono text-cyan-300 bg-[#0d121c] border border-cyan-500/30 rounded px-2.5 py-1.5">
+                          {adStatusMessage}
+                        </div>
+                      )}
+
                       <button
                         type="button"
-                        onClick={onStartMatch}
+                        onClick={() => onStartMatch()}
                         className={`w-full flex items-center justify-center gap-2 px-5 py-3 rounded-lg font-bold text-sm transition-colors shadow-lg cursor-pointer ${
                           config.matchMode === 'zombies'
                             ? 'bg-lime-500 hover:bg-lime-400 text-slate-950'
@@ -925,7 +966,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                       >
                         <Play className="w-4 h-4 fill-current" />
                         {config.mode === 'multiplayer'
-                          ? `Join "${config.roomId}" · ${formatMatchModeLabel(config.matchMode)}`
+                          ? `Join "${config.roomId || 'alpha-1'}" · ${formatMatchModeLabel(config.matchMode)}`
                           : `Deploy · ${formatMatchModeLabel(config.matchMode)} (${activeMap.name})`}
                       </button>
                     </div>
@@ -1354,9 +1395,14 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                           onChange={(e) =>
                             onUpdateConfig({
                               mode: 'multiplayer',
-                              roomId: e.target.value.replace(/[^a-zA-Z0-9_-]/g, '') || 'alpha-1',
+                              roomId: e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''),
                             })
                           }
+                          onBlur={() => {
+                            if (!config.roomId.trim()) {
+                              onUpdateConfig({ roomId: 'alpha-1' });
+                            }
+                          }}
                           placeholder="alpha-1"
                           className="w-full px-3 py-1.5 rounded-md bg-[#0d121c] border border-slate-700 focus:border-sky-400 focus:outline-none text-xs font-mono text-white"
                         />
@@ -1365,7 +1411,14 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                         <label className="block text-[11px] text-slate-400 mb-1">Arena Map</label>
                         <select
                           value={config.mapId}
-                          onChange={(e) => selectMap(e.target.value as MapId)}
+                          onChange={(e) => {
+                            const mid = e.target.value as MapId;
+                            onUpdateConfig({
+                              mode: 'multiplayer',
+                              mapId: mid,
+                              teamSize: MAPS[mid]?.infantryOnly ? 5 : config.teamSize,
+                            });
+                          }}
                           className="w-full px-2.5 py-1.5 rounded-md bg-[#0d121c] border border-slate-700 focus:border-sky-400 focus:outline-none text-xs text-white"
                         >
                           {MAP_ORDER.map((mid) => (
@@ -1456,23 +1509,41 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                       </div>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (config.mode !== 'multiplayer') {
-                          onUpdateConfig({ mode: 'multiplayer' });
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onStartMatch({
+                            mode: 'multiplayer',
+                            roomId: (config.roomId || 'alpha-1').trim() || 'alpha-1',
+                          })
                         }
-                        onStartMatch();
-                      }}
-                      className={`w-full flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-bold text-sm transition-colors cursor-pointer ${
-                        config.matchMode === 'zombies'
-                          ? 'bg-lime-500 hover:bg-lime-400 text-slate-950'
-                          : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-                      }`}
-                    >
-                      <Play className="w-4 h-4 fill-current" />
-                      Connect &amp; Join &ldquo;{config.roomId}&rdquo;
-                    </button>
+                        className={`flex-1 flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-bold text-sm transition-colors cursor-pointer ${
+                          config.matchMode === 'zombies'
+                            ? 'bg-lime-500 hover:bg-lime-400 text-slate-950'
+                            : 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                        }`}
+                      >
+                        <Play className="w-4 h-4 fill-current" />
+                        Connect &amp; Join &ldquo;{config.roomId || 'alpha-1'}&rdquo;
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const rid = (config.roomId || 'alpha-1').trim() || 'alpha-1';
+                          void pokiService.getShareableUrl({ room: rid }).then((url) => {
+                            void navigator.clipboard?.writeText(url).then(() => {
+                              setCopiedInvite(true);
+                              window.setTimeout(() => setCopiedInvite(false), 2200);
+                            });
+                          });
+                        }}
+                        className="px-3 py-2.5 rounded-lg bg-[#0d121c] hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-sky-300 whitespace-nowrap cursor-pointer"
+                      >
+                        {copiedInvite ? 'Invite Copied!' : 'Copy Invite Link'}
+                      </button>
+                    </div>
                   </div>
 
                   {/* Active Rooms List */}
@@ -1543,7 +1614,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                onUpdateConfig({
+                                onStartMatch({
                                   mode: 'multiplayer',
                                   roomId: rm.roomId,
                                   mapId: rm.mapId,
@@ -1555,7 +1626,6 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                                   scoreLimit: rm.scoreLimit,
                                   botFill: rm.botFill,
                                 });
-                                onStartMatch();
                               }}
                               className="px-4 py-1.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold cursor-pointer"
                             >
@@ -1638,7 +1708,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={onStartMatch}
+                        onClick={() => onStartMatch()}
                         className="flex items-center gap-2 px-5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition-colors cursor-pointer"
                       >
                         <Play className="w-3.5 h-3.5 fill-current" />
@@ -1731,6 +1801,21 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div className="w-full max-w-xs">
+              <div className="text-xs text-slate-400 mb-1.5">Tactical Supply Drop (Poki Ad)</div>
+              <button
+                type="button"
+                disabled={adBusy}
+                onClick={onWatchRewardedAd}
+                className="w-full py-2 px-3 rounded-md bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/60 text-cyan-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {adBusy ? 'Loading Poki Ad...' : 'Watch Ad · Full HP, Ammo & +1 Airstrike'}
+              </button>
+              {adStatusMessage && (
+                <div className="text-[11px] font-mono text-cyan-300 mt-1.5">{adStatusMessage}</div>
+              )}
             </div>
           </div>
 
@@ -1833,11 +1918,12 @@ export const GameMenus: React.FC<GameMenusProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onStartMatch}
-                className="flex items-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors cursor-pointer"
+                disabled={adBusy}
+                onClick={() => onStartMatch(undefined, true)}
+                className="flex items-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors cursor-pointer disabled:opacity-60"
               >
                 <RotateCcw className="w-4 h-4" />
-                Play Again
+                {adBusy ? 'Loading Ad...' : 'Play Again'}
               </button>
             </div>
           </div>

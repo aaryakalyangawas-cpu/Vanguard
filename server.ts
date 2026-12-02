@@ -331,6 +331,13 @@ async function startServer() {
         return;
       }
 
+      if (msg.type === 'ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong' }));
+        }
+        return;
+      }
+
       if (msg.type === 'join') {
         if (currentRoom) {
           removePlayerFromVehicleSeats(currentRoom, clientId);
@@ -344,6 +351,25 @@ async function startServer() {
           .slice(0, 16) || 'ALPHA-1';
 
         let room = rooms.get(roomId);
+        if (
+          room &&
+          (room.winnerName ||
+            room.timeRemaining <= 0 ||
+            (msg.resetIfEnded && (room.blueScore >= room.scoreLimit || room.redScore >= room.scoreLimit)))
+        ) {
+          room.blueScore = 0;
+          room.redScore = 0;
+          room.winnerName = null;
+          room.zombieWave = 1;
+          room.timeRemaining = 360;
+          for (const existingPlayer of room.players.values()) {
+            existingPlayer.kills = 0;
+            existingPlayer.deaths = 0;
+            existingPlayer.gunGameTier = 0;
+            existingPlayer.health = 100;
+            existingPlayer.alive = true;
+          }
+        }
         if (!room) {
           const rawMode = String(msg.matchMode || 'tdm');
           const matchMode: MatchMode =

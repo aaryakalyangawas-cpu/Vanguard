@@ -309,6 +309,8 @@ export class FpsEngine {
   private mpClient = new MultiplayerClient();
   private mpConnected = false;
   private mpHumanCount = 1;
+  private mpIsRoomHost = true;
+  private adMuted = false;
   private netSendAccum = 0;
 
   // Loop & timing
@@ -777,7 +779,9 @@ export class FpsEngine {
         const rulesChanged =
           this.config.matchMode !== info.matchMode ||
           this.config.teamSize !== info.teamSize ||
+          this.config.scoreLimit !== info.scoreLimit ||
           this.config.botFill !== info.botFill;
+        this.config.roomId = info.roomId;
         this.config.mapId = info.mapId;
         this.config.matchMode = info.matchMode;
         this.config.teamSize = info.teamSize;
@@ -835,12 +839,17 @@ export class FpsEngine {
     const isFfa = this.isFfaLike();
 
     const myId = this.mpClient.playerId;
+    this.mpIsRoomHost = snap.players.length === 0 || snap.players[0].id === myId;
     const activeIds = new Set<string>();
 
     for (const rp of snap.players) {
       if (rp.id === myId) {
-        if (this.player && this.config.matchMode === 'gun_game' && (rp.gunGameTier ?? 0) > this.player.gunGameTier) {
-          this.player.gunGameTier = rp.gunGameTier ?? 0;
+        if (this.player) {
+          this.player.kills = Math.max(this.player.kills, rp.kills);
+          this.player.deaths = Math.max(this.player.deaths, rp.deaths);
+          if (this.config.matchMode === 'gun_game' && (rp.gunGameTier ?? 0) > this.player.gunGameTier) {
+            this.player.gunGameTier = rp.gunGameTier ?? 0;
+          }
         }
         continue;
       }
@@ -974,6 +983,8 @@ export class FpsEngine {
         this.winnerName = ggWin.name;
         this.endMatch();
       }
+    } else if (snap.timeRemaining <= 0 && !this.isZombieMode()) {
+      this.endMatch();
     }
   }
 
@@ -1032,6 +1043,20 @@ export class FpsEngine {
       this.player.health = Math.max(0, this.player.health - msg.damage);
       soundEngine.playDamageTaken();
       this.cameraShake = Math.min(0.85, this.cameraShake + msg.damage * 0.005);
+
+      const attackerActor = this.actors.find((a) => a.id === `hum-${msg.attackerId}`);
+      if (attackerActor) {
+        const dx = attackerActor.position.x - this.player.position.x;
+        const dz = attackerActor.position.z - this.player.position.z;
+        const worldAngle = Math.atan2(-dx, -dz);
+        const relAngle = worldAngle - this.player.yaw;
+        this.damageIndicators.push({
+          id: this.dmgSeq++,
+          angleRad: relAngle,
+          intensity: THREE.MathUtils.clamp(msg.damage / 45, 0.45, 1.0),
+          expiresAt: performance.now() + 950,
+        });
+      }
 
       if (msg.killed || this.player.health <= 0) {
         this.player.health = 0;
@@ -1436,7 +1461,7 @@ export class FpsEngine {
   public updateConfig(next: Partial<MatchConfig>) {
     const prevMap = this.config.mapId;
     this.config = { ...this.config, ...next };
-    soundEngine.setMuted(this.config.muted);
+    soundEngine.setMuted(this.config.muted || this.adMuted);
 
     if (next.startingWeapon) this.loadout[0] = next.startingWeapon;
     if (next.startingSecondary) this.loadout[1] = next.startingSecondary;
@@ -1450,6 +1475,37 @@ export class FpsEngine {
       this.loadArena(next.mapId);
       this.setupMatchActors();
     }
+    this.emitHud();
+  }
+
+  public setAdMute(muted: boolean) {
+    this.adMuted = muted;
+    soundEngine.setMuted(this.config.muted || this.adMuted);
+    if (muted && document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock();
+    }
+  }
+
+  public grantRewardedSupplyDrop() {
+    if (!this.player) return;
+    this.player.health = this.player.maxHealth;
+    this.stamina = 100;
+    this.grenades = Math.min(4, this.grenades + 2);
+    this.carriedBelts = Math.min(4, this.carriedBelts + 2);
+    this.airstrikeCharges = Math.min(3, this.airstrikeCharges + 1);
+    for (const wid of this.loadout) {
+      const spec = WEAPONS[wid];
+      const st = this.weaponStates[wid];
+      if (spec && st) {
+        st.mag = spec.magSize;
+        st.reserve = spec.reserveMax;
+      }
+    }
+    this.streakBanner = 'POKI SUPPLY DROP · FULL HP, AMMO & +1 AIRSTRIKE';
+    this.streakBannerTimer = 3.5;
+    this.pickupNotice = 'Rewarded Supply Drop Delivered!';
+    this.pickupNoticeTimer = 2.8;
+    soundEngine.playPickup();
     this.emitHud();
   }
 
@@ -1485,10 +1541,10 @@ export class FpsEngine {
     this.lobbyZoom = THREE.MathUtils.clamp(this.lobbyZoom + delta * 0.0012, 0.35, 1.85);
   }
 
-  public startNewMatch(nextConfig?: MatchConfig) {
+  public startNewMatch(nextConfig?: MatchConfig, bonusAirstrikes = 0) {
     if (nextConfig) {
       this.config = { ...nextConfig };
-      soundEngine.setMuted(this.config.muted);
+      soundEngine.setMuted(this.config.muted || this.adMuted);
     }
 
     this.lobbyInspecting = false;
@@ -1554,13 +1610,15 @@ export class FpsEngine {
     this.streakCurrent = 0;
     this.streakBest = 0;
     this.uavActiveTimer = 0;
-    this.airstrikeCharges = 1;
+    this.airstrikeCharges = Math.min(3, 1 + Math.max(0, bonusAirstrikes));
     this.streakBanner = isGunGame
       ? `GUN GAME · TIER 1/${GUN_GAME_LADDER.length} (${WEAPONS[GUN_GAME_LADDER[0]].shortName})`
       : this.isZombieMode()
       ? 'OUTBREAK · WAVE 1 INCOMING — SURVIVE THE HORDE'
+      : bonusAirstrikes > 0
+      ? `SUPPLY DROP ACTIVE · ${this.airstrikeCharges} AIRSTRIKE CHARGES READY`
       : null;
-    this.streakBannerTimer = isGunGame || this.isZombieMode() ? 3.5 : 0;
+    this.streakBannerTimer = isGunGame || this.isZombieMode() || bonusAirstrikes > 0 ? 3.5 : 0;
     this.lockCandidateId = null;
     this.lockCandidateName = null;
     this.lockProgress = 0;
@@ -1594,8 +1652,9 @@ export class FpsEngine {
     }
 
     if (this.config.mode === 'multiplayer') {
+      this.mpIsRoomHost = true;
       this.mpClient.connectAndJoin({
-        roomId: (this.config.roomId || 'alpha-1').trim(),
+        roomId: (this.config.roomId || 'alpha-1').trim() || 'alpha-1',
         username: this.player.name,
         team: this.isZombieMode() ? 'blue' : this.player.team,
         mapId: this.config.mapId,
@@ -1604,6 +1663,7 @@ export class FpsEngine {
         scoreLimit: this.config.scoreLimit,
         botFill: this.config.botFill,
         weaponId: this.activeWeapon,
+        resetIfEnded: true,
       });
     } else {
       this.mpClient.disconnect();
@@ -4656,7 +4716,11 @@ export class FpsEngine {
           else this.redScore += 1;
         }
         wonGunGame = this.promoteGunGameActor(attacker);
-        if (this.config.mode === 'multiplayer' && !victim.isHuman && attacker.isPlayer) {
+        if (
+          this.config.mode === 'multiplayer' &&
+          !victim.isHuman &&
+          (attacker.isPlayer || (this.mpIsRoomHost && this.config.matchMode === 'tdm'))
+        ) {
           this.mpClient.sendBotKill(attacker.team, attacker.gunGameTier, this.zombieWave);
         }
       }
@@ -4744,6 +4808,7 @@ export class FpsEngine {
     this.isCookingGrenade = false;
     this.activeMountedMg = null;
     soundEngine.updateVehicleEngine(false, 0, false);
+    soundEngine.updateHelicopterAudio(false, 0, false);
     if (this.activeVehicle) {
       for (let s = 0; s < this.activeVehicle.seats.length; s++) {
         if (this.activeVehicle.seats[s] === this.player.id) this.activeVehicle.seats[s] = null;

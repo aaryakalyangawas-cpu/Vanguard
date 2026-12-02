@@ -15,6 +15,7 @@ import { MAPS } from './game/arena';
 import { HudSnapshot, MatchConfig, PlayerAccount, WeaponId } from './game/types';
 import { WEAPONS } from './game/weapons';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
+import { pokiService } from './services/pokiSdk';
 
 const CONFIG_STORAGE_KEY = 'vanguard_arena_config_v3';
 const ACCOUNT_STORAGE_KEY = 'vanguard_arena_account_v1';
@@ -84,6 +85,11 @@ function loadInitialConfig(): MatchConfig {
     if (merged.touchControls !== 'auto' && merged.touchControls !== 'on' && merged.touchControls !== 'off') {
       merged.touchControls = 'auto';
     }
+    const urlRoom = pokiService.getRoomParam();
+    if (urlRoom && urlRoom.trim()) {
+      merged.mode = 'multiplayer';
+      merged.roomId = urlRoom.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'alpha-1';
+    }
     return merged;
   } catch {
     return DEFAULT_CONFIG;
@@ -119,12 +125,20 @@ export default function App() {
   const [showScoreboard, setShowScoreboard] = useState(false);
   const [inspecting3D, setInspecting3D] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
+  const [bonusAirstrikes, setBonusAirstrikes] = useState(0);
+  const [adBusy, setAdBusy] = useState(false);
+  const [adStatusMessage, setAdStatusMessage] = useState<string | null>(null);
   const statsSubmittedForMatchRef = useRef(false);
 
-  // Mount Three.js WebGL Engine once in isolated ref container
+  // Initialize Poki SDK and mount Three.js WebGL Engine once in isolated ref container
   useEffect(() => {
     const container = canvasMountRef.current;
     if (!container) return;
+
+    void pokiService.init();
+    const unsubAd = pokiService.onAdPlayingChange((playing) => {
+      engineRef.current?.setAdMute(playing);
+    });
 
     let engine: FpsEngine | null = null;
     try {
@@ -132,16 +146,24 @@ export default function App() {
         setHud(snapshot);
       });
       engineRef.current = engine;
+      pokiService.gameLoadingFinished();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to initialize 3D WebGL renderer.';
       setInitError(msg);
     }
 
     return () => {
+      unsubAd();
+      pokiService.setGameplayActive(false);
       engine?.dispose();
       engineRef.current = null;
     };
   }, []);
+
+  // Sync Poki gameplayStart / gameplayStop with active match phase
+  useEffect(() => {
+    pokiService.setGameplayActive(hud?.phase === 'playing' && !adBusy);
+  }, [hud?.phase, adBusy]);
 
   // Track Tab key for in-match scoreboard overlay
   useEffect(() => {
@@ -170,19 +192,18 @@ export default function App() {
   }, []);
 
   const handleUpdateConfig = useCallback((next: Partial<MatchConfig>) => {
-    setConfig((prev) => {
-      const updated = { ...prev, ...next };
-      try {
-        localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(updated));
-      } catch {
-        // Ignore storage quota errors
-      }
-      engineRef.current?.updateConfig(updated);
-      if (next.startingWeapon) {
-        engineRef.current?.selectWeaponFromUi(next.startingWeapon);
-      }
-      return updated;
-    });
+    const updated: MatchConfig = { ...configRef.current, ...next };
+    configRef.current = updated;
+    setConfig(updated);
+    try {
+      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(updated));
+    } catch {
+      // Ignore storage quota errors
+    }
+    engineRef.current?.updateConfig(updated);
+    if (next.startingWeapon) {
+      engineRef.current?.selectWeaponFromUi(next.startingWeapon);
+    }
   }, []);
 
   const handleAccountComplete = useCallback(
@@ -236,13 +257,56 @@ export default function App() {
     }
   }, [hud, account]);
 
-  const handleStartMatch = useCallback(() => {
-    setShowScoreboard(false);
-    setShowAccountModal(false);
-    setShowAndroidModal(false);
-    setInspecting3D(false);
-    engineRef.current?.startNewMatch(configRef.current);
-  }, []);
+  const handleStartMatch = useCallback(
+    async (override?: Partial<MatchConfig>, showCommercialBreak = false) => {
+      if (override && typeof override === 'object' && !('nativeEvent' in override)) {
+        handleUpdateConfig(override);
+      }
+      setShowScoreboard(false);
+      setShowAccountModal(false);
+      setShowAndroidModal(false);
+      setInspecting3D(false);
+
+      if (showCommercialBreak) {
+        setAdBusy(true);
+        await pokiService.showCommercialBreak({
+          onStart: () => engineRef.current?.setAdMute(true),
+          onEnd: () => engineRef.current?.setAdMute(false),
+        });
+        setAdBusy(false);
+      }
+
+      const bonus = bonusAirstrikes;
+      if (bonus > 0) setBonusAirstrikes(0);
+      engineRef.current?.startNewMatch(configRef.current, bonus);
+    },
+    [handleUpdateConfig, bonusAirstrikes]
+  );
+
+  const handleWatchRewardedAd = useCallback(async () => {
+    if (adBusy) return;
+    setAdBusy(true);
+    setAdStatusMessage(null);
+    const result = await pokiService.showRewardedBreak({
+      onStart: () => engineRef.current?.setAdMute(true),
+      onEnd: () => engineRef.current?.setAdMute(false),
+    });
+    setAdBusy(false);
+
+    if (result.rewarded) {
+      if (hud?.phase === 'paused') {
+        engineRef.current?.grantRewardedSupplyDrop();
+        setAdStatusMessage('Supply Drop delivered: Full HP, Full Ammo & +1 Airstrike!');
+      } else {
+        setBonusAirstrikes(2);
+        setAdStatusMessage('Supply Drop Ready: +2 Airstrike Charges for your next match!');
+      }
+    } else if (result.blocked) {
+      setAdStatusMessage('Poki Ads require poki.com or an adblock-free browser.');
+    } else {
+      setAdStatusMessage('Ad closed early — finish the ad to unlock Supply Drop.');
+    }
+  }, [adBusy, hud?.phase]);
 
   const handleResumeMatch = useCallback(() => {
     engineRef.current?.resumeMatch();
@@ -433,8 +497,14 @@ export default function App() {
           onOpenAccount={() => setShowAccountModal(true)}
           onOpenAndroidApp={() => setShowAndroidModal(true)}
           isAppInstalled={isInstalled}
+          onWatchRewardedAd={() => void handleWatchRewardedAd()}
+          bonusAirstrikes={bonusAirstrikes}
+          adBusy={adBusy}
+          adStatusMessage={adStatusMessage}
           onUpdateConfig={handleUpdateConfig}
-          onStartMatch={handleStartMatch}
+          onStartMatch={(override, showCommercialBreak) =>
+            void handleStartMatch(override, showCommercialBreak)
+          }
           onResumeMatch={handleResumeMatch}
           onReturnToLobby={handleReturnToLobby}
         />

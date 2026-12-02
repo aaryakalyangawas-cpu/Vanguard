@@ -174,9 +174,23 @@ export class MultiplayerClient {
   public connected = false;
   private callbacks: MultiplayerCallbacks = {};
   private pendingJoin: Record<string, unknown> | null = null;
+  private manualDisconnect = false;
+  private reconnectTimer: number | null = null;
+  private pingTimer: number | null = null;
 
   public setCallbacks(cb: MultiplayerCallbacks) {
     this.callbacks = cb;
+  }
+
+  private clearTimers() {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
   }
 
   public connectAndJoin(params: {
@@ -189,7 +203,9 @@ export class MultiplayerClient {
     scoreLimit: number;
     botFill: boolean;
     weaponId: WeaponId;
+    resetIfEnded?: boolean;
   }) {
+    this.manualDisconnect = false;
     this.pendingJoin = { type: 'join', ...params };
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -201,22 +217,35 @@ export class MultiplayerClient {
       return;
     }
 
+    this.openSocket();
+  }
+
+  private openSocket() {
+    this.clearTimers();
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws`;
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       this.connected = true;
       this.callbacks.onConnectionChange?.(true);
       if (this.pendingJoin) {
         ws.send(JSON.stringify(this.pendingJoin));
       }
+      this.pingTimer = window.setInterval(() => {
+        if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 15000);
     };
 
     ws.onmessage = (ev) => {
+      if (this.ws !== ws) return;
       try {
         const msg = JSON.parse(ev.data);
+        if (msg.type === 'pong') return;
         if (msg.type === 'welcome') {
           this.playerId = msg.playerId;
         } else if (msg.type === 'joined') {
@@ -251,11 +280,22 @@ export class MultiplayerClient {
     };
 
     ws.onclose = () => {
+      if (this.ws !== ws) return;
+      this.clearTimers();
+      this.ws = null;
       this.connected = false;
       this.callbacks.onConnectionChange?.(false);
+      if (!this.manualDisconnect && this.pendingJoin) {
+        this.reconnectTimer = window.setTimeout(() => {
+          if (!this.manualDisconnect && this.pendingJoin) {
+            this.openSocket();
+          }
+        }, 1500);
+      }
     };
 
     ws.onerror = () => {
+      if (this.ws !== ws) return;
       this.connected = false;
       this.callbacks.onConnectionChange?.(false);
     };
@@ -374,14 +414,17 @@ export class MultiplayerClient {
   }
 
   public disconnect() {
+    this.manualDisconnect = true;
     this.pendingJoin = null;
+    this.clearTimers();
     if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = null;
       try {
-        this.ws.close();
+        oldWs.close();
       } catch {
         // Ignore
       }
-      this.ws = null;
     }
     this.connected = false;
     this.callbacks.onConnectionChange?.(false);
