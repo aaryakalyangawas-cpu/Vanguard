@@ -684,11 +684,11 @@ class SoundEngine {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = isHeadshot ? 'triangle' : 'sine';
-    const startFreq = isHeadshot ? 1480 : 880;
+    const startFreq = isHeadshot ? 1580 : 920;
     osc.frequency.setValueAtTime(startFreq, now);
-    osc.frequency.exponentialRampToValueAtTime(isHeadshot ? 1920 : 520, now + 0.06);
+    osc.frequency.exponentialRampToValueAtTime(isHeadshot ? 2240 : 540, now + 0.06);
 
-    gain.gain.setValueAtTime(isHeadshot ? 0.2 : 0.14, now);
+    gain.gain.setValueAtTime(isHeadshot ? 0.23 : 0.14, now);
     gain.gain.exponentialRampToValueAtTime(0.004, now + 0.085);
 
     osc.connect(gain);
@@ -696,19 +696,58 @@ class SoundEngine {
     osc.start(now);
     osc.stop(now + 0.09);
 
+    if (isHeadshot) {
+      const ping = ctx.createOscillator();
+      const pingGain = ctx.createGain();
+      ping.type = 'sine';
+      ping.frequency.setValueAtTime(2680, now);
+      ping.frequency.exponentialRampToValueAtTime(1980, now + 0.09);
+      pingGain.gain.setValueAtTime(0.14, now);
+      pingGain.gain.exponentialRampToValueAtTime(0.004, now + 0.095);
+      ping.connect(pingGain);
+      pingGain.connect(ctx.destination);
+      ping.start(now);
+      ping.stop(now + 0.1);
+    }
+
     if (isKill) {
       const killOsc = ctx.createOscillator();
       const killGain = ctx.createGain();
       killOsc.type = 'sine';
       killOsc.frequency.setValueAtTime(660, now + 0.03);
       killOsc.frequency.setValueAtTime(990, now + 0.09);
-      killGain.gain.setValueAtTime(0.16, now + 0.03);
+      killGain.gain.setValueAtTime(0.18, now + 0.03);
       killGain.gain.exponentialRampToValueAtTime(0.005, now + 0.22);
       killOsc.connect(killGain);
       killGain.connect(ctx.destination);
       killOsc.start(now + 0.03);
       killOsc.stop(now + 0.23);
     }
+  }
+
+  public playMultiKill(count: number) {
+    if (count < 2) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = count >= 4 ? [587.33, 783.99, 1046.5, 1318.5] : count === 3 ? [587.33, 783.99, 1046.5] : [587.33, 880];
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const t = now + i * 0.065;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.12, t);
+      gain.gain.exponentialRampToValueAtTime(0.004, t + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.19);
+    });
+  }
+
+  public unlock() {
+    void this.ensureContext();
   }
 
   public playDamageTaken() {

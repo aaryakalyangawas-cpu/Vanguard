@@ -48,9 +48,11 @@ import {
   HudSnapshot,
   KillFeedItem,
   LoadoutSlots,
+  LobbyAdPerks,
   LockOnHudState,
   MapId,
   MatchConfig,
+  PokiRewardKind,
   RadarBlip,
   ScoreboardEntry,
   TeamId,
@@ -111,6 +113,7 @@ const _vecA = new THREE.Vector3();
 const _vecB = new THREE.Vector3();
 const _vecC = new THREE.Vector3();
 const _dir = new THREE.Vector3();
+const _bulletLookTmp = new THREE.Vector3();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 
 interface BallisticBullet {
@@ -311,6 +314,12 @@ export class FpsEngine {
   private mpHumanCount = 1;
   private mpIsRoomHost = true;
   private adMuted = false;
+  private adPaused = false;
+  private inMatchDropsUsed = 0;
+  private readonly inMatchDropsMax = 3;
+  private revivesUsed = 0;
+  private readonly revivesMax = 2;
+  private juggernautActive = false;
   private netSendAccum = 0;
 
   // Loop & timing
@@ -347,7 +356,8 @@ export class FpsEngine {
   private zombieSpawnTimer = 0;
   private zombieIntermissionTimer = 0;
   private zombieLivesLeft = 3;
-  private readonly zombieMaxLives = 3;
+  private zombieMaxLives = 3;
+  private zombieLastStandTimer = 0;
   private totalZombieKills = 0;
   private zombieSeq = 1;
   private baseAtmosphere: ArenaData['atmosphere'] | null = null;
@@ -400,7 +410,7 @@ export class FpsEngine {
 
   // Grenade, Mounted Emplacements & Vehicle state
   private grenades = 2;
-  private readonly maxGrenades = 3;
+  private maxGrenades = 3;
   private isCookingGrenade = false;
   private grenadeCookTimer = 0;
   private activeMountedMg: MountedMgNode | null = null;
@@ -414,7 +424,7 @@ export class FpsEngine {
   private mgReloadTimer = 0;
   private mgReloadDuration = 2.1;
   private carriedBelts = 1;
-  private readonly maxCarriedBelts = 4;
+  private maxCarriedBelts = 4;
   private isDiggingTrench = false;
   private digTrenchTimer = 0;
   private readonly digTrenchDuration = 1.15;
@@ -441,6 +451,11 @@ export class FpsEngine {
   private hitmarkerTime = 0;
   private lastEliminatedName: string | null = null;
   private lastEliminatedHeadshot = false;
+  private multiKillCount = 0;
+  private multiKillExpiresAt = 0;
+  private lastKillBonusLabel: string | null = null;
+  private damageFlash = 0;
+  private matchElapsed = 0;
   private pointerLocked = false;
   private isTouchDevice = false;
 
@@ -1043,6 +1058,7 @@ export class FpsEngine {
       this.player.health = Math.max(0, this.player.health - msg.damage);
       soundEngine.playDamageTaken();
       this.cameraShake = Math.min(0.85, this.cameraShake + msg.damage * 0.005);
+      this.damageFlash = Math.min(1, this.damageFlash + THREE.MathUtils.clamp(msg.damage / 38, 0.35, 0.85));
 
       const attackerActor = this.actors.find((a) => a.id === `hum-${msg.attackerId}`);
       if (attackerActor) {
@@ -1064,6 +1080,9 @@ export class FpsEngine {
         this.player.deaths += 1;
         this.player.respawnTimer = 3.2;
         this.streakCurrent = 0;
+        this.multiKillCount = 0;
+        this.multiKillExpiresAt = 0;
+        this.damageFlash = 0;
         this.uavActiveTimer = 0;
         if (this.activeMountedMg) {
           this.activeMountedMg.muzzleFlash.visible = false;
@@ -1077,9 +1096,16 @@ export class FpsEngine {
         if (this.isZombieMode()) {
           this.zombieLivesLeft = Math.max(0, this.zombieLivesLeft - 1);
           if (this.zombieLivesLeft <= 0 && !this.actors.some((a) => a.isHuman && a.alive)) {
-            this.winner = 'red';
-            this.winnerName = 'Infected Horde';
-            this.endMatch();
+            if (this.revivesUsed < this.revivesMax) {
+              this.zombieLastStandTimer = 10.0;
+              if (document.pointerLockElement === this.renderer.domElement) {
+                document.exitPointerLock();
+              }
+            } else {
+              this.winner = 'red';
+              this.winnerName = 'Infected Horde';
+              this.endMatch();
+            }
           }
         }
       }
@@ -1486,27 +1512,123 @@ export class FpsEngine {
     }
   }
 
-  public grantRewardedSupplyDrop() {
-    if (!this.player) return;
-    this.player.health = this.player.maxHealth;
-    this.stamina = 100;
-    this.grenades = Math.min(4, this.grenades + 2);
-    this.carriedBelts = Math.min(4, this.carriedBelts + 2);
-    this.airstrikeCharges = Math.min(3, this.airstrikeCharges + 1);
-    for (const wid of this.loadout) {
-      const spec = WEAPONS[wid];
-      const st = this.weaponStates[wid];
-      if (spec && st) {
-        st.mag = spec.magSize;
-        st.reserve = spec.reserveMax;
+  public setAdPaused(paused: boolean) {
+    this.adPaused = paused;
+    if (paused && document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock();
+    }
+  }
+
+  public grantRewardedSupplyDrop(): boolean {
+    return this.grantRewardedPerk('medevac_supply');
+  }
+
+  public grantRewardedPerk(kind: PokiRewardKind): boolean {
+    if (!this.player) return false;
+
+    if (kind === 'revive_lives') {
+      if (this.revivesUsed >= this.revivesMax) return false;
+      this.revivesUsed += 1;
+      this.zombieLastStandTimer = 0;
+
+      if (this.phase === 'ended') {
+        this.phase = 'playing';
+        this.winner = null;
+        this.winnerName = null;
+        this.weaponPivot.visible = true;
+      }
+
+      if (this.isZombieMode()) {
+        this.zombieMaxLives = Math.min(7, this.zombieMaxLives + 2);
+        this.zombieLivesLeft = Math.min(this.zombieMaxLives, this.zombieLivesLeft + 2);
+      }
+
+      this.respawnActor(this.player);
+      this.player.health = this.player.maxHealth;
+      this.player.spawnShieldTimer = 4.0;
+      this.stamina = 100;
+      this.airstrikeCharges = Math.min(4, this.airstrikeCharges + 1);
+      const curSpec = WEAPONS[this.activeWeapon];
+      const curState = this.weaponStates[this.activeWeapon];
+      if (curSpec && curState) {
+        curState.mag = curSpec.magSize;
+        curState.reserve = Math.max(curState.reserve, curSpec.magSize * 2);
+      }
+      this.streakBanner = 'EMERGENCY MEDEVAC REVIVE · +2 LIVES, 4s SHIELD & +1 AIR STRIKE';
+      this.streakBannerTimer = 4.0;
+      this.pickupNotice = 'Revived with +2 Lives & +1 Air Strike!';
+      this.pickupNoticeTimer = 3.0;
+      soundEngine.playPickup();
+      this.requestPointerLock();
+      this.emitHud();
+      return true;
+    }
+
+    if (this.inMatchDropsUsed >= this.inMatchDropsMax) {
+      return false;
+    }
+    this.inMatchDropsUsed += 1;
+
+    if (kind === 'airstrike_pack') {
+      this.airstrikeCharges = Math.min(4, this.airstrikeCharges + 2);
+      this.uavActiveTimer = Math.max(this.uavActiveTimer, 30);
+      this.streakBanner = 'POKI AIR SUPPORT · +2 AIR STRIKES & 30s UAV RECON';
+      this.pickupNotice = '+2 Air Strikes & UAV Recon Ready!';
+    } else if (kind === 'heavy_ordnance') {
+      this.maxGrenades = Math.max(this.maxGrenades, 4);
+      this.maxCarriedBelts = Math.max(this.maxCarriedBelts, 6);
+      this.carriedBelts = Math.min(this.maxCarriedBelts, this.carriedBelts + 2);
+      this.grenades = Math.min(this.maxGrenades, this.grenades + 2);
+      this.airstrikeCharges = Math.min(4, this.airstrikeCharges + 1);
+      for (const wid of this.loadout) {
+        const spec = WEAPONS[wid];
+        const st = this.weaponStates[wid];
+        if (spec && st) {
+          st.mag = spec.magSize;
+          st.reserve = Math.max(st.reserve, Math.ceil(spec.reserveMax * 1.5));
+        }
+      }
+      this.streakBanner = 'HEAVY ORDNANCE DROP · +2 BELTS, +2 FRAGS & +50% AMMO';
+      this.pickupNotice = 'Heavy Ordnance & +1 Air Strike Delivered!';
+    } else {
+      // 'medevac_supply' | 'juggernaut_lives'
+      this.juggernautActive = true;
+      this.player.maxHealth = Math.max(this.player.maxHealth, 150);
+      this.player.health = this.player.maxHealth;
+      this.stamina = 100;
+      this.grenades = Math.min(this.maxGrenades, this.grenades + 1);
+      for (const wid of this.loadout) {
+        const spec = WEAPONS[wid];
+        const st = this.weaponStates[wid];
+        if (spec && st) {
+          st.mag = spec.magSize;
+          st.reserve = Math.max(st.reserve, spec.reserveMax);
+        }
+      }
+      if (this.isZombieMode()) {
+        this.zombieMaxLives = Math.min(7, this.zombieMaxLives + 1);
+        this.zombieLivesLeft = Math.min(this.zombieMaxLives, this.zombieLivesLeft + 1);
+        this.streakBanner = 'MEDEVAC SUPPLY · 150 OVER-ARMOR, AMMO & +1 ZOMBIE LIFE';
+        this.pickupNotice = '150 HP Over-Armor & +1 Zombie Life!';
+      } else {
+        this.streakBanner = 'MEDEVAC SUPPLY · 150 HP OVER-ARMOR & FULL AMMO';
+        this.pickupNotice = '150 HP Over-Armor & Full Ammo Delivered!';
       }
     }
-    this.streakBanner = 'POKI SUPPLY DROP · FULL HP, AMMO & +1 AIRSTRIKE';
-    this.streakBannerTimer = 3.5;
-    this.pickupNotice = 'Rewarded Supply Drop Delivered!';
+
+    this.streakBannerTimer = 3.8;
     this.pickupNoticeTimer = 2.8;
     soundEngine.playPickup();
     this.emitHud();
+    return true;
+  }
+
+  public cancelZombieLastStand() {
+    if (!this.isZombieMode() || this.phase !== 'playing') return;
+    this.zombieLastStandTimer = 0;
+    this.winner = 'red';
+    this.winnerName = 'Infected Horde';
+    this.endMatch();
   }
 
   public setLobbyInspecting(inspecting: boolean) {
@@ -1541,13 +1663,23 @@ export class FpsEngine {
     this.lobbyZoom = THREE.MathUtils.clamp(this.lobbyZoom + delta * 0.0012, 0.35, 1.85);
   }
 
-  public startNewMatch(nextConfig?: MatchConfig, bonusAirstrikes = 0) {
+  public startNewMatch(nextConfig?: MatchConfig, lobbyPerks?: LobbyAdPerks) {
     if (nextConfig) {
       this.config = { ...nextConfig };
       soundEngine.setMuted(this.config.muted || this.adMuted);
     }
 
     this.lobbyInspecting = false;
+    this.adPaused = false;
+    this.inMatchDropsUsed = 0;
+    this.revivesUsed = 0;
+    this.zombieLastStandTimer = 0;
+
+    const hasAirstrikePerk = Boolean(lobbyPerks?.airstrikePack);
+    const hasJuggernautPerk = Boolean(lobbyPerks?.juggernaut);
+    const hasOrdnancePerk = Boolean(lobbyPerks?.heavyOrdnance);
+    this.juggernautActive = hasJuggernautPerk;
+
     const isGunGame = this.config.matchMode === 'gun_game';
     this.loadout = isGunGame
       ? [GUN_GAME_LADDER[0], GUN_GAME_LADDER[0], GUN_GAME_LADDER[0]]
@@ -1573,6 +1705,7 @@ export class FpsEngine {
     this.zombieSpawnQueue = [];
     this.zombieSpawnTimer = 0;
     this.zombieIntermissionTimer = 0;
+    this.zombieMaxLives = hasJuggernautPerk ? 5 : 3;
     this.zombieLivesLeft = this.zombieMaxLives;
     this.totalZombieKills = 0;
     this.stamina = 100;
@@ -1584,7 +1717,14 @@ export class FpsEngine {
     this.recoilOffsetYaw = 0;
     this.hitmarkerType = 'none';
     this.lastEliminatedName = null;
-    this.grenades = 2;
+    this.lastEliminatedHeadshot = false;
+    this.multiKillCount = 0;
+    this.multiKillExpiresAt = 0;
+    this.lastKillBonusLabel = null;
+    this.damageFlash = 0;
+    this.matchElapsed = 0;
+    this.maxGrenades = hasOrdnancePerk ? 4 : 3;
+    this.grenades = hasOrdnancePerk ? 4 : 2;
     this.isCookingGrenade = false;
     this.grenadeCookTimer = 0;
     this.activeMountedMg = null;
@@ -1594,7 +1734,8 @@ export class FpsEngine {
     this.repairTimer = 0;
     this.mgReloading = false;
     this.mgReloadTimer = 0;
-    this.carriedBelts = 1;
+    this.maxCarriedBelts = hasOrdnancePerk ? 6 : 4;
+    this.carriedBelts = hasOrdnancePerk ? 3 : 1;
     this.isDiggingTrench = false;
     this.digTrenchTimer = 0;
     this.hmgFlashTimer = 0;
@@ -1609,16 +1750,22 @@ export class FpsEngine {
     this.arsenalOpen = false;
     this.streakCurrent = 0;
     this.streakBest = 0;
-    this.uavActiveTimer = 0;
-    this.airstrikeCharges = Math.min(3, 1 + Math.max(0, bonusAirstrikes));
+    this.uavActiveTimer = hasAirstrikePerk ? 30 : 0;
+    this.airstrikeCharges = Math.min(4, 1 + (hasAirstrikePerk ? 2 : 0) + (hasOrdnancePerk ? 1 : 0));
+
+    const activePerkLabels: string[] = [];
+    if (hasAirstrikePerk) activePerkLabels.push(`${this.airstrikeCharges} AIR STRIKES + UAV`);
+    if (hasJuggernautPerk) activePerkLabels.push(this.isZombieMode() ? '150 HP + 5 LIVES' : '150 HP OVER-ARMOR');
+    if (hasOrdnancePerk) activePerkLabels.push('+50% AMMO + 3 BELTS');
+
     this.streakBanner = isGunGame
       ? `GUN GAME · TIER 1/${GUN_GAME_LADDER.length} (${WEAPONS[GUN_GAME_LADDER[0]].shortName})`
+      : activePerkLabels.length > 0
+      ? `PERKS ARMED · ${activePerkLabels.join(' · ')}`
       : this.isZombieMode()
       ? 'OUTBREAK · WAVE 1 INCOMING — SURVIVE THE HORDE'
-      : bonusAirstrikes > 0
-      ? `SUPPLY DROP ACTIVE · ${this.airstrikeCharges} AIRSTRIKE CHARGES READY`
       : null;
-    this.streakBannerTimer = isGunGame || this.isZombieMode() || bonusAirstrikes > 0 ? 3.5 : 0;
+    this.streakBannerTimer = isGunGame || this.isZombieMode() || activePerkLabels.length > 0 ? 4.0 : 0;
     this.lockCandidateId = null;
     this.lockCandidateName = null;
     this.lockProgress = 0;
@@ -1645,6 +1792,20 @@ export class FpsEngine {
     this.applySceneAtmosphere(this.isZombieMode());
     this.weaponStates = this.createFreshWeaponStates();
     this.setupMatchActors();
+
+    if (hasJuggernautPerk && this.player) {
+      this.player.maxHealth = 150;
+      this.player.health = 150;
+    }
+    if (hasOrdnancePerk) {
+      for (const wid of this.loadout) {
+        const spec = WEAPONS[wid];
+        const st = this.weaponStates[wid];
+        if (spec && st) {
+          st.reserve = Math.ceil(spec.reserveMax * 1.5);
+        }
+      }
+    }
 
     // Prebuild the 3 carried loadout viewmodels
     for (const w of this.loadout) {
@@ -2141,10 +2302,14 @@ export class FpsEngine {
     window.addEventListener('wheel', this.handleWheel, { passive: true });
     window.addEventListener('contextmenu', this.handleContextMenu);
     document.addEventListener('pointerlockchange', this.handlePointerLockChange);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    window.addEventListener('blur', this.handleWindowBlur);
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
   }
 
   private handleFirstTouch = () => {
+    soundEngine.unlock();
     if (!this.isTouchDevice) {
       this.isTouchDevice = true;
       this.emitHud();
@@ -2157,6 +2322,29 @@ export class FpsEngine {
 
   private handleContextLost = (e: Event) => {
     e.preventDefault();
+    if (this.phase === 'playing') {
+      this.pauseMatch();
+    }
+  };
+
+  private handleContextRestored = () => {
+    this.handleResize();
+    this.emitHud();
+  };
+
+  private handleVisibilityChange = () => {
+    if (document.hidden && this.phase === 'playing' && !this.adPaused) {
+      this.pauseMatch();
+    }
+  };
+
+  private handleWindowBlur = () => {
+    this.keys = {};
+    this.mouseDownLeft = false;
+    this.mouseDownRight = false;
+    if (this.phase === 'playing' && !this.adPaused && !this.isTouchControlsActive()) {
+      this.pauseMatch();
+    }
   };
 
   private handleContextMenu = (e: MouseEvent) => {
@@ -2167,7 +2355,16 @@ export class FpsEngine {
 
   private handlePointerLockChange = () => {
     this.pointerLocked = document.pointerLockElement === this.renderer.domElement;
-    if (!this.pointerLocked && this.phase === 'playing' && !this.arsenalOpen && !this.isTouchControlsActive()) {
+    const isZombieLastStand =
+      this.isZombieMode() && !this.player?.alive && this.zombieLivesLeft <= 0;
+    if (
+      !this.pointerLocked &&
+      this.phase === 'playing' &&
+      !this.arsenalOpen &&
+      !this.isTouchControlsActive() &&
+      !this.adPaused &&
+      !isZombieLastStand
+    ) {
       this.mouseDownLeft = false;
       this.mouseDownRight = false;
       this.phase = 'paused';
@@ -2187,6 +2384,18 @@ export class FpsEngine {
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
+    soundEngine.unlock();
+
+    const targetEl = e.target as HTMLElement | null;
+    if (
+      targetEl &&
+      (targetEl.tagName === 'INPUT' ||
+        targetEl.tagName === 'TEXTAREA' ||
+        targetEl.tagName === 'SELECT')
+    ) {
+      return;
+    }
+
     if (e.code === 'Escape' && this.arsenalOpen) {
       e.preventDefault();
       this.closeArsenal();
@@ -2194,6 +2403,18 @@ export class FpsEngine {
     }
 
     if (this.arsenalOpen) return;
+
+    if (
+      this.phase === 'playing' &&
+      (e.code === 'Space' ||
+        e.code === 'ArrowUp' ||
+        e.code === 'ArrowDown' ||
+        e.code === 'ArrowLeft' ||
+        e.code === 'ArrowRight' ||
+        e.code === 'Tab')
+    ) {
+      e.preventDefault();
+    }
 
     this.keys[e.code] = true;
 
@@ -2333,6 +2554,7 @@ export class FpsEngine {
   };
 
   private handleMouseDown = (e: MouseEvent) => {
+    soundEngine.unlock();
     if (this.phase !== 'playing' || this.arsenalOpen || this.isTouchControlsActive()) return;
     if (!this.pointerLocked && e.target === this.renderer.domElement) {
       this.requestPointerLock();
@@ -4623,7 +4845,8 @@ export class FpsEngine {
       if (wouldKill) {
         attacker.kills += 1;
         const wonGunGame = this.promoteGunGameActor(attacker);
-        this.registerPlayerKillStreak();
+        const distM = attacker.position.distanceTo(victim.position);
+        this.registerPlayerKillStreak(isHeadshot, distM);
         if (wonGunGame || (this.config.matchMode === 'ffa' && attacker.kills >= this.config.scoreLimit)) {
           this.winnerName = attacker.name;
           this.endMatch();
@@ -4639,6 +4862,7 @@ export class FpsEngine {
     if (victim.isPlayer) {
       soundEngine.playDamageTaken();
       this.cameraShake = Math.min(0.85, this.cameraShake + amount * 0.005);
+      this.damageFlash = Math.min(1, this.damageFlash + THREE.MathUtils.clamp(amount / 38, 0.35, 0.85));
       const dx = attacker.position.x - victim.position.x;
       const dz = attacker.position.z - victim.position.z;
       const worldAngle = Math.atan2(-dx, -dz);
@@ -4659,6 +4883,9 @@ export class FpsEngine {
 
       if (victim.isPlayer) {
         this.streakCurrent = 0;
+        this.multiKillCount = 0;
+        this.multiKillExpiresAt = 0;
+        this.damageFlash = 0;
         this.uavActiveTimer = 0;
         if (this.activeMountedMg) {
           this.activeMountedMg.muzzleFlash.visible = false;
@@ -4688,7 +4915,8 @@ export class FpsEngine {
           attacker.kills += 1;
         }
         if (attacker.isPlayer) {
-          this.registerPlayerKillStreak();
+          const distM = attacker.position.distanceTo(victim.position);
+          this.registerPlayerKillStreak(isHeadshot, distM);
         }
         if (this.isZombieMode()) {
           if (victim.isZombie) {
@@ -4754,9 +4982,16 @@ export class FpsEngine {
           this.zombieLivesLeft <= 0 &&
           (this.config.mode === 'solo' || !this.actors.some((a) => a.isHuman && a.alive))
         ) {
-          this.winner = 'red';
-          this.winnerName = 'Infected Horde';
-          this.endMatch();
+          if (this.revivesUsed < this.revivesMax) {
+            this.zombieLastStandTimer = 10.0;
+            if (document.pointerLockElement === this.renderer.domElement) {
+              document.exitPointerLock();
+            }
+          } else {
+            this.winner = 'red';
+            this.winnerName = 'Infected Horde';
+            this.endMatch();
+          }
         }
       } else if (wonGunGame || (this.config.matchMode === 'ffa' && attacker.kills >= this.config.scoreLimit)) {
         this.winnerName = attacker.name;
@@ -4773,11 +5008,40 @@ export class FpsEngine {
     return false;
   }
 
-  private registerPlayerKillStreak() {
+  private registerPlayerKillStreak(isHeadshot = false, distMeters = 0) {
+    const now = performance.now();
     this.streakCurrent += 1;
     if (this.streakCurrent > this.streakBest) {
       this.streakBest = this.streakCurrent;
     }
+
+    if (now <= this.multiKillExpiresAt) {
+      this.multiKillCount += 1;
+    } else {
+      this.multiKillCount = 1;
+    }
+    this.multiKillExpiresAt = now + 4500;
+
+    if (this.multiKillCount >= 2) {
+      soundEngine.playMultiKill(this.multiKillCount);
+    }
+
+    const parts: string[] = [];
+    if (this.multiKillCount === 2) parts.push('DOUBLE KILL');
+    else if (this.multiKillCount === 3) parts.push('TRIPLE KILL');
+    else if (this.multiKillCount === 4) parts.push('QUAD FEED');
+    else if (this.multiKillCount >= 5) parts.push(`${this.multiKillCount}× UNSTOPPABLE`);
+
+    if (isHeadshot) parts.push('HEADSHOT');
+    if (distMeters >= 65) parts.push(`LONGSHOT ${Math.round(distMeters)}m`);
+
+    const bonusPts =
+      100 +
+      (this.multiKillCount >= 2 ? (this.multiKillCount - 1) * 50 : 0) +
+      (isHeadshot ? 50 : 0) +
+      (distMeters >= 65 ? 50 : 0);
+    this.lastKillBonusLabel =
+      parts.length > 0 ? `${parts.join(' · ')} · +${bonusPts}` : `+${bonusPts}`;
 
     if (this.streakCurrent === 2) {
       this.uavActiveTimer = 25;
@@ -5355,7 +5619,17 @@ export class FpsEngine {
     if (!p.alive) {
       soundEngine.updateVehicleEngine(false, 0, false);
       soundEngine.updateHelicopterAudio(false, 0, false);
-      if (!this.isZombieMode() || this.zombieLivesLeft > 0) {
+      if (this.isZombieMode() && this.zombieLivesLeft <= 0) {
+        if (this.zombieLastStandTimer > 0) {
+          this.zombieLastStandTimer = Math.max(0, this.zombieLastStandTimer - dt);
+          if (this.zombieLastStandTimer <= 0) {
+            this.winner = 'red';
+            this.winnerName = 'Infected Horde';
+            this.endMatch();
+            return;
+          }
+        }
+      } else {
         p.respawnTimer -= dt;
         if (p.respawnTimer <= 0) {
           this.respawnActor(p);
@@ -7700,7 +7974,8 @@ export class FpsEngine {
       b.traveled += stepDist;
       b.visualPos.lerp(b.pos, Math.min(1, dt * 32));
       b.mesh.position.copy(b.visualPos);
-      b.mesh.lookAt(b.visualPos.clone().add(b.vel));
+      _bulletLookTmp.copy(b.visualPos).add(b.vel);
+      b.mesh.lookAt(_bulletLookTmp);
 
       if (b.traveled >= b.maxRange || b.pos.y < -4) {
         this.removeBulletAt(i);
@@ -8106,18 +8381,27 @@ export class FpsEngine {
       this.updatePickups(dt);
       this.updateEffects(dt);
     } else if (this.phase === 'playing') {
-      if (this.config.mode === 'solo' && !this.isZombieMode()) {
-        this.timeRemaining = Math.max(0, this.timeRemaining - dt);
-        if (this.timeRemaining <= 0) {
-          this.endMatch();
+      if (!this.adPaused) {
+        this.matchElapsed += dt;
+        if (this.damageFlash > 0) {
+          this.damageFlash = Math.max(0, this.damageFlash - dt * 3.2);
+        }
+        if (this.config.mode === 'solo' && !this.isZombieMode()) {
+          this.timeRemaining = Math.max(0, this.timeRemaining - dt);
+          if (this.timeRemaining <= 0) {
+            this.endMatch();
+          }
+        }
+
+        if (this.phase === 'playing') {
+          this.updatePlayer(dt);
+          this.updateRemoteHumansAndBots(dt);
+          this.updatePickups(dt);
+          this.updateEffects(dt);
         }
       }
 
       if (this.phase === 'playing') {
-        this.updatePlayer(dt);
-        this.updateRemoteHumansAndBots(dt);
-        this.updatePickups(dt);
-        this.updateEffects(dt);
 
         if (this.arena.oceanTextures) {
           this.arena.oceanTextures.map.offset.x = (this.arena.oceanTextures.map.offset.x + dt * 0.012) % 1;
@@ -8179,6 +8463,9 @@ export class FpsEngine {
     this.damageIndicators = this.damageIndicators.filter((d) => d.expiresAt > now);
     if (this.hitmarkerType !== 'none' && now - this.hitmarkerTime > 260) {
       this.hitmarkerType = 'none';
+    }
+    if (this.lastKillBonusLabel && now - this.hitmarkerTime > 1600) {
+      this.lastKillBonusLabel = null;
     }
 
     this.renderer.render(this.scene, this.camera);
@@ -8451,6 +8738,7 @@ export class FpsEngine {
           brutesRemaining:
             aliveZombies.filter((z) => z.zombieVariant === 'brute').length +
             this.zombieSpawnQueue.filter((v) => v === 'brute').length,
+          lastStandTimer: this.zombieLastStandTimer,
         }
       : null;
 
@@ -8470,6 +8758,13 @@ export class FpsEngine {
       timeRemaining: this.timeRemaining,
       gunGame: gunGameHud,
       zombies: zombieHud,
+      adPerks: {
+        inMatchDropsUsed: this.inMatchDropsUsed,
+        inMatchDropsMax: this.inMatchDropsMax,
+        revivesUsed: this.revivesUsed,
+        revivesMax: this.revivesMax,
+        juggernautActive: this.juggernautActive,
+      },
       winnerName: this.winnerName,
       health: this.player?.health ?? 100,
       maxHealth: this.player?.maxHealth ?? 100,
@@ -8503,6 +8798,10 @@ export class FpsEngine {
       hitmarkerTime: this.hitmarkerTime,
       lastEliminatedName: this.lastEliminatedName,
       lastEliminatedHeadshot: this.lastEliminatedHeadshot,
+      multiKillCount: this.multiKillCount,
+      lastKillBonusLabel: this.lastKillBonusLabel,
+      damageFlash: this.damageFlash,
+      matchElapsed: this.matchElapsed,
       playerPos: {
         x: this.player?.position.x ?? 0,
         z: this.player?.position.z ?? 0,
@@ -8639,7 +8938,10 @@ export class FpsEngine {
     window.removeEventListener('wheel', this.handleWheel);
     window.removeEventListener('contextmenu', this.handleContextMenu);
     document.removeEventListener('pointerlockchange', this.handlePointerLockChange);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    window.removeEventListener('blur', this.handleWindowBlur);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
     if (document.pointerLockElement === this.renderer.domElement) {
       document.exitPointerLock();

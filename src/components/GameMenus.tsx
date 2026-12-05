@@ -11,6 +11,8 @@ import {
   Info,
   Layers,
   MapPin,
+  Maximize2,
+  Minimize2,
   Play,
   RefreshCw,
   RotateCcw,
@@ -32,11 +34,13 @@ import { fetchActiveRooms } from '../game/multiplayer';
 import {
   Difficulty,
   HudSnapshot,
+  LobbyAdPerks,
   MapId,
   MatchConfig,
   MatchMode,
   MultiplayerRoomSummary,
   PlayerAccount,
+  PokiRewardKind,
   TeamId,
   TouchControlsMode,
   WeaponCategory,
@@ -62,8 +66,13 @@ interface GameMenusProps {
   onOpenAccount: () => void;
   onOpenAndroidApp: () => void;
   isAppInstalled?: boolean;
-  onWatchRewardedAd: () => void;
-  bonusAirstrikes: number;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
+  lobbyAdPerks: LobbyAdPerks;
+  onClaimLobbyPerk: (perkKey: keyof LobbyAdPerks) => void;
+  onWatchInMatchReward: (kind: PokiRewardKind) => void;
+  onDoubleMatchStats: () => void;
+  endStatsDoubled: boolean;
   adBusy: boolean;
   adStatusMessage: string | null;
   onUpdateConfig: (next: Partial<MatchConfig>) => void;
@@ -128,9 +137,14 @@ export const GameMenus: React.FC<GameMenusProps> = ({
   onLobbyPreset,
   onOpenAccount,
   onOpenAndroidApp,
-  isAppInstalled,
-  onWatchRewardedAd,
-  bonusAirstrikes,
+  isAppInstalled = false,
+  isFullscreen = false,
+  onToggleFullscreen,
+  lobbyAdPerks,
+  onClaimLobbyPerk,
+  onWatchInMatchReward,
+  onDoubleMatchStats,
+  endStatsDoubled,
   adBusy,
   adStatusMessage,
   onUpdateConfig,
@@ -378,26 +392,19 @@ export const GameMenus: React.FC<GameMenusProps> = ({
         onWheel={handleBackdropWheel}
       >
         <div className="my-auto w-full max-w-6xl rounded-xl bg-[#0d121c]/94 border border-slate-700/85 shadow-2xl overflow-hidden">
-          {/* Clean 3-Zone Top Bar */}
+          {/* Clean 3-Zone Poki Header */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-3.5 bg-[#090d15] border-b border-slate-800/90">
-            <div className="flex items-center gap-3">
-              <div>
-                <div className="flex items-center gap-2.5">
-                  <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
-                    Vanguard Arena
-                  </h1>
-                  <span className="hidden md:inline font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#141c2b] border border-slate-700 text-amber-300 whitespace-nowrap">
-                    {formatMatchModeLabel(config.matchMode).toUpperCase()}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400">
-                  Drag outside panel to orbit 3D arena · {activeMap.name} ({activeMap.sizeLabel})
-                </p>
-              </div>
+            <div className="min-w-0">
+              <h1 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white whitespace-nowrap">
+                Vanguard Arena
+              </h1>
+              <p className="text-[11px] text-slate-400 truncate">
+                {formatMatchModeLabel(config.matchMode)} · {activeMap.name} ({activeMap.sizeLabel})
+              </p>
             </div>
 
             {/* Center Nav Tabs */}
-            <nav className="flex flex-wrap items-center rounded-lg bg-[#121824] border border-slate-800 p-1 gap-0.5">
+            <nav className="flex items-center rounded-lg bg-[#121824] border border-slate-800 p-1 gap-0.5 overflow-x-auto max-w-full">
               {navTabs.map((t) => (
                 <button
                   key={t.id}
@@ -415,56 +422,50 @@ export const GameMenus: React.FC<GameMenusProps> = ({
               ))}
             </nav>
 
-            {/* Right Utility Controls & Primary CTA */}
-            <div className="flex flex-wrap items-center gap-2">
+            {/* Right Callsign, Audio, Fullscreen & Primary CTA */}
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={onOpenAccount}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#121824] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="flex items-center gap-1.5 min-h-[36px] px-2.5 py-1.5 rounded-lg bg-[#121824] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                title="Customize Callsign or Sign In"
               >
-                <UserCheck className="w-3.5 h-3.5 text-amber-400" />
-                <span className="font-semibold text-white max-w-[96px] truncate">{config.username}</span>
-                <span className="text-[10px] font-mono px-1 rounded bg-slate-800 text-slate-400">
-                  {account && !account.isGuest ? 'Account' : 'Guest'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenAndroidApp}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#121824] hover:bg-slate-800 border border-emerald-500/45 text-emerald-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                title="Install on Android or Download Android Studio APK Project"
-              >
-                <Smartphone className="w-3.5 h-3.5" />
-                {isAppInstalled ? 'Android Installed' : 'Android App'}
-              </button>
-
-              <button
-                type="button"
-                onClick={onToggleInspect3D}
-                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#121824] hover:bg-slate-800 border border-cyan-500/45 text-cyan-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Eye className="w-3.5 h-3.5" />
-                Inspect 3D
+                <UserCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="font-semibold text-white max-w-[92px] truncate">{config.username}</span>
+                {account && !account.isGuest && (
+                  <span className="text-[10px] font-mono text-emerald-400">· Pro</span>
+                )}
               </button>
 
               <button
                 type="button"
                 onClick={() => onUpdateConfig({ muted: !config.muted })}
-                className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors shrink-0 cursor-pointer"
+                className="min-w-[36px] min-h-[36px] p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors shrink-0 flex items-center justify-center cursor-pointer"
                 aria-label={config.muted ? 'Unmute Audio' : 'Mute Audio'}
                 title={config.muted ? 'Muted (Click to Unmute)' : 'Audio On'}
               >
                 {config.muted ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4" />}
               </button>
 
+              {onToggleFullscreen && (
+                <button
+                  type="button"
+                  onClick={onToggleFullscreen}
+                  className="min-w-[36px] min-h-[36px] p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors shrink-0 flex items-center justify-center cursor-pointer"
+                  aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                  title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+                >
+                  {isFullscreen ? <Minimize2 className="w-4 h-4 text-amber-400" /> : <Maximize2 className="w-4 h-4" />}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => onStartMatch()}
-                className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs sm:text-sm transition-colors whitespace-nowrap shrink-0 shadow-lg cursor-pointer"
+                className="flex items-center gap-1.5 min-h-[36px] px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs sm:text-sm transition-colors whitespace-nowrap shrink-0 shadow-lg cursor-pointer"
               >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                {config.mode === 'multiplayer' ? 'Join Match' : 'Deploy'}
+                <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                {config.mode === 'multiplayer' ? 'Join Match' : 'Play Now'}
               </button>
             </div>
           </div>
@@ -546,13 +547,23 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                           </h2>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => setLobbyTab('arenas')}
-                          className="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
-                        >
-                          Change Arena (7)
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={onToggleInspect3D}
+                            className="flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#0a0f18] hover:bg-slate-800 border border-cyan-500/45 text-xs font-semibold text-cyan-300 whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            Inspect 3D
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setLobbyTab('arenas')}
+                            className="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            Change Arena (7)
+                          </button>
+                        </div>
                       </div>
 
                       <p className="text-xs text-slate-400 leading-relaxed mb-3">{activeMap.description}</p>
@@ -698,14 +709,20 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                   {/* Right 5 Cols: Session, Mode Parameters & Deploy */}
                   <div className="lg:col-span-5 rounded-lg bg-[#121824] border border-slate-800 p-4 flex flex-col justify-between gap-3.5">
                     <div className="space-y-3">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <h2 className="font-display text-base font-semibold text-white flex items-center gap-2">
                           <SlidersHorizontal className="w-4 h-4 text-amber-400" />
                           Deployment Setup
                         </h2>
-                        <span className="font-mono text-[11px] text-slate-400">
-                          {formatMatchModeLabel(config.matchMode)}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={onOpenAndroidApp}
+                          className="flex items-center gap-1 px-2 py-1 rounded bg-[#0d121c] hover:bg-slate-800 border border-emerald-500/40 text-[11px] font-medium text-emerald-300 whitespace-nowrap shrink-0 cursor-pointer"
+                          title="Install on Android or Download Android Studio Project"
+                        >
+                          <Smartphone className="w-3 h-3 shrink-0" />
+                          {isAppInstalled ? 'App Installed' : 'Android App'}
+                        </button>
                       </div>
 
                       {/* Solo vs Online Multiplayer */}
@@ -929,24 +946,75 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                         <span>G Frag</span>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={adBusy}
-                          onClick={onWatchRewardedAd}
-                          className={`flex-1 min-w-[180px] flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
-                            bonusAirstrikes > 0
-                              ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
-                              : 'bg-[#0d121c] hover:bg-slate-800 border-cyan-500/45 text-cyan-300'
-                          }`}
-                        >
-                          <Flame className="w-3.5 h-3.5" />
-                          {adBusy
-                            ? 'Loading Poki Ad...'
-                            : bonusAirstrikes > 0
-                            ? `Poki Bonus Ready (+${bonusAirstrikes} Airstrikes)`
-                            : 'Watch Ad · +2 Bonus Airstrikes'}
-                        </button>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
+                          <span>Optional Tactical Perks (Watch Ad)</span>
+                          <span className="tabular-nums text-cyan-300">
+                            {(lobbyAdPerks.airstrikePack ? 1 : 0) +
+                              (lobbyAdPerks.juggernaut ? 1 : 0) +
+                              (lobbyAdPerks.heavyOrdnance ? 1 : 0)}
+                            /2 armed
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                          <button
+                            type="button"
+                            disabled={
+                              adBusy ||
+                              lobbyAdPerks.airstrikePack ||
+                              (lobbyAdPerks.juggernaut && lobbyAdPerks.heavyOrdnance)
+                            }
+                            onClick={() => onClaimLobbyPerk('airstrikePack')}
+                            className={`min-h-[40px] flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-55 whitespace-nowrap shrink-0 ${
+                              lobbyAdPerks.airstrikePack
+                                ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
+                                : 'bg-[#0d121c] hover:bg-slate-800 border-cyan-500/45 text-cyan-300'
+                            }`}
+                          >
+                            <Flame className="w-3.5 h-3.5 shrink-0" />
+                            <span>{lobbyAdPerks.airstrikePack ? 'Armed · +2 Strikes & UAV' : '+2 Strikes & UAV'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={
+                              adBusy ||
+                              lobbyAdPerks.juggernaut ||
+                              (lobbyAdPerks.airstrikePack && lobbyAdPerks.heavyOrdnance)
+                            }
+                            onClick={() => onClaimLobbyPerk('juggernaut')}
+                            className={`min-h-[40px] flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-55 whitespace-nowrap shrink-0 ${
+                              lobbyAdPerks.juggernaut
+                                ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
+                                : 'bg-[#0d121c] hover:bg-slate-800 border-cyan-500/45 text-cyan-300'
+                            }`}
+                          >
+                            <Shield className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              {lobbyAdPerks.juggernaut
+                                ? 'Armed · 150 HP + Lives'
+                                : config.matchMode === 'zombies'
+                                ? '150 HP & +2 Lives'
+                                : '150 HP Over-Armor'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={
+                              adBusy ||
+                              lobbyAdPerks.heavyOrdnance ||
+                              (lobbyAdPerks.airstrikePack && lobbyAdPerks.juggernaut)
+                            }
+                            onClick={() => onClaimLobbyPerk('heavyOrdnance')}
+                            className={`min-h-[40px] flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-55 whitespace-nowrap shrink-0 ${
+                              lobbyAdPerks.heavyOrdnance
+                                ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
+                                : 'bg-[#0d121c] hover:bg-slate-800 border-cyan-500/45 text-cyan-300'
+                            }`}
+                          >
+                            <Layers className="w-3.5 h-3.5 shrink-0" />
+                            <span>{lobbyAdPerks.heavyOrdnance ? 'Armed · +50% Ammo' : 'Belts, Frags & Ammo'}</span>
+                          </button>
+                        </div>
                       </div>
 
                       {adStatusMessage && (
@@ -1803,18 +1871,59 @@ export const GameMenus: React.FC<GameMenusProps> = ({
               </div>
             </div>
 
-            <div className="w-full max-w-xs">
-              <div className="text-xs text-slate-400 mb-1.5">Tactical Supply Drop (Poki Ad)</div>
-              <button
-                type="button"
-                disabled={adBusy}
-                onClick={onWatchRewardedAd}
-                className="w-full py-2 px-3 rounded-md bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/60 text-cyan-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60"
-              >
-                {adBusy ? 'Loading Poki Ad...' : 'Watch Ad · Full HP, Ammo & +1 Airstrike'}
-              </button>
+            <div className="w-full max-w-md space-y-2">
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>Tactical Support Drops (Watch Ad)</span>
+                <span className="font-mono tabular-nums text-cyan-300">
+                  {Math.max(0, hud.adPerks.inMatchDropsMax - hud.adPerks.inMatchDropsUsed)}/
+                  {hud.adPerks.inMatchDropsMax} left
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  disabled={adBusy || hud.adPerks.inMatchDropsUsed >= hud.adPerks.inMatchDropsMax}
+                  onClick={() => onWatchInMatchReward('airstrike_pack')}
+                  className="min-h-[42px] py-2 px-2.5 rounded-md bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/60 text-cyan-200 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {adBusy ? 'Loading Ad...' : '+2 Strikes & UAV'}
+                </button>
+                <button
+                  type="button"
+                  disabled={adBusy || hud.adPerks.inMatchDropsUsed >= hud.adPerks.inMatchDropsMax}
+                  onClick={() => onWatchInMatchReward('medevac_supply')}
+                  className="min-h-[42px] py-2 px-2.5 rounded-md bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-400/60 text-emerald-200 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {hud.matchMode === 'zombies' ? '150 HP & +1 Life' : '150 HP & Ammo'}
+                </button>
+                <button
+                  type="button"
+                  disabled={adBusy || hud.adPerks.inMatchDropsUsed >= hud.adPerks.inMatchDropsMax}
+                  onClick={() => onWatchInMatchReward('heavy_ordnance')}
+                  className="min-h-[42px] py-2 px-2.5 rounded-md bg-amber-600/20 hover:bg-amber-600/35 border border-amber-400/60 text-amber-200 text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  +2 Belts &amp; Frags
+                </button>
+              </div>
+              {hud.matchMode === 'zombies' &&
+                hud.zombies &&
+                hud.zombies.livesLeft < hud.zombies.maxLives &&
+                hud.adPerks.revivesUsed < hud.adPerks.revivesMax && (
+                  <button
+                    type="button"
+                    disabled={adBusy}
+                    onClick={() => onWatchInMatchReward('revive_lives')}
+                    className="w-full min-h-[42px] py-2 px-3 rounded-md bg-lime-500/20 hover:bg-lime-500/30 border border-lime-400/60 text-lime-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {adBusy
+                      ? 'Loading Ad...'
+                      : `Watch Ad · Medevac +2 Zombie Lives & +1 Strike (${
+                          hud.adPerks.revivesMax - hud.adPerks.revivesUsed
+                        } left)`}
+                  </button>
+                )}
               {adStatusMessage && (
-                <div className="text-[11px] font-mono text-cyan-300 mt-1.5">{adStatusMessage}</div>
+                <div className="text-[11px] font-mono text-cyan-300 mt-1">{adStatusMessage}</div>
               )}
             </div>
           </div>
@@ -1842,6 +1951,10 @@ export const GameMenus: React.FC<GameMenusProps> = ({
       : isFfa
       ? hud.winnerName === hud.playerUsername
       : hud.winner === hud.playerTeam;
+    const myRow = hud.scoreboard.find((e) => e.isPlayer);
+    const myKd = myRow
+      ? (myRow.kills / Math.max(1, myRow.deaths)).toFixed(2)
+      : '0.00';
     return (
       <div className="fixed inset-0 z-20 flex items-start justify-center p-3 sm:p-6 bg-[#070a10]/80 overflow-y-auto touch-pan-y">
         <div className="my-auto w-full max-w-4xl space-y-5">
@@ -1905,14 +2018,50 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                     </>
                   )}
                 </p>
+                {myRow && (
+                  <p className="text-xs font-mono text-slate-300 mt-1.5 tabular-nums">
+                    Kills <span className="text-white font-semibold">{myRow.kills}</span>
+                    {' · '}Deaths <span className="text-white font-semibold">{myRow.deaths}</span>
+                    {' · '}K/D <span className="text-amber-300 font-semibold">{myKd}</span>
+                    {' · '}Best Streak <span className="text-emerald-300 font-semibold">{hud.killStreak.best}</span>
+                  </p>
+                )}
               </div>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {isZombies &&
+                !playerWon &&
+                hud.adPerks.revivesUsed < hud.adPerks.revivesMax && (
+                  <button
+                    type="button"
+                    disabled={adBusy}
+                    onClick={() => onWatchInMatchReward('revive_lives')}
+                    className="min-h-[44px] flex items-center gap-2 px-4 py-2.5 rounded-lg bg-lime-500 hover:bg-lime-400 text-slate-950 font-bold text-sm transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    <Biohazard className="w-4 h-4 shrink-0" />
+                    {adBusy
+                      ? 'Loading Ad...'
+                      : `Watch Ad · Revive Wave ${hud.zombies?.wave ?? 1} (+2 Lives)`}
+                  </button>
+                )}
+              <button
+                type="button"
+                disabled={adBusy || endStatsDoubled}
+                onClick={onDoubleMatchStats}
+                className={`min-h-[44px] flex items-center gap-2 px-4 py-2.5 rounded-lg border text-sm font-semibold transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 ${
+                  endStatsDoubled
+                    ? 'bg-emerald-500/15 border-emerald-400 text-emerald-300'
+                    : 'bg-cyan-600/20 hover:bg-cyan-600/35 border-cyan-400/60 text-cyan-200'
+                }`}
+              >
+                <Award className="w-4 h-4 shrink-0" />
+                {endStatsDoubled ? '2× Kills Claimed' : 'Watch Ad · 2× Career Kills'}
+              </button>
               <button
                 type="button"
                 onClick={onReturnToLobby}
-                className="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium transition-colors cursor-pointer"
+                className="min-h-[44px] px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 Return to Lobby
               </button>
@@ -1920,12 +2069,17 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                 type="button"
                 disabled={adBusy}
                 onClick={() => onStartMatch(undefined, true)}
-                className="flex items-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors cursor-pointer disabled:opacity-60"
+                className="min-h-[44px] flex items-center gap-2 px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-sm transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
               >
-                <RotateCcw className="w-4 h-4" />
+                <RotateCcw className="w-4 h-4 shrink-0" />
                 {adBusy ? 'Loading Ad...' : 'Play Again'}
               </button>
             </div>
+            {adStatusMessage && (
+              <div className="w-full text-xs font-mono text-cyan-300 bg-[#080c14] border border-cyan-500/30 rounded px-3 py-2">
+                {adStatusMessage}
+              </div>
+            )}
           </div>
 
           <ScoreboardModal

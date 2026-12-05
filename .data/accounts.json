@@ -7,5 +7,14 @@
     "deaths": 0,
     "matches": 0,
     "createdAt": 1794823755965
+  },
+  {
+    "id": "acc-mxaknayi-7u1m",
+    "email": "poki_verify_1796484768564@test.local",
+    "username": "PokiVerify",
+    "kills": 24,
+    "deaths": 2,
+    "matches": 1,
+    "createdAt": 1796484768570
   }
 ]

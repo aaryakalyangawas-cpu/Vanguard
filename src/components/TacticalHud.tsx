@@ -4,6 +4,8 @@ import {
   Crosshair,
   Flame,
   MapPin,
+  Maximize2,
+  Minimize2,
   Pause,
   Plane,
   Radio,
@@ -20,11 +22,17 @@ interface TacticalHudProps {
   hud: HudSnapshot;
   showScoreboard: boolean;
   muted: boolean;
+  isFullscreen?: boolean;
+  adBusy: boolean;
+  adStatusMessage: string | null;
   onRequestLock: () => void;
   onPause: () => void;
   onToggleScoreboard: () => void;
   onToggleMute: () => void;
+  onToggleFullscreen?: () => void;
   onSelectSlot: (slotIndex: 0 | 1 | 2) => void;
+  onReviveZombie: () => void;
+  onGiveUpLastStand: () => void;
 }
 
 function formatClock(seconds: number): string {
@@ -38,11 +46,17 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
   hud,
   showScoreboard,
   muted,
+  isFullscreen = false,
+  adBusy,
+  adStatusMessage,
   onRequestLock,
   onPause,
   onToggleScoreboard,
   onToggleMute,
+  onToggleFullscreen,
   onSelectSlot,
+  onReviveZombie,
+  onGiveUpLastStand,
 }) => {
   const activeSpec = WEAPONS[hud.activeWeapon] || WEAPONS.m4a1;
   const activeState = hud.weaponStates[hud.activeWeapon] || {
@@ -81,10 +95,22 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
 
   const lowAmmo = activeState.mag <= Math.ceil(activeSpec.magSize * 0.25);
   const lowHealth = hud.health <= 30;
-  const showHitmarker = hud.hitmarkerType !== 'none' && performance.now() - hud.hitmarkerTime < 220;
+  const hitAgeMs = performance.now() - hud.hitmarkerTime;
+  const showHitmarker = hud.hitmarkerType !== 'none' && hitAgeMs < 220;
+  const hitScale = showHitmarker ? 1 + (1 - Math.min(1, hitAgeMs / 220)) * 0.22 : 1;
 
   return (
     <div className="fixed inset-0 z-20 pointer-events-none select-none">
+      {/* Impact Damage Flash Vignette */}
+      {hud.isAlive && hud.damageFlash > 0.02 && (
+        <div
+          className="absolute inset-0"
+          style={{
+            boxShadow: `inset 0 0 130px rgba(239, 68, 68, ${(hud.damageFlash * 0.62).toFixed(3)})`,
+          }}
+        />
+      )}
+
       {/* Low Health Vignette */}
       {hud.isAlive && lowHealth && (
         <div
@@ -432,8 +458,11 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
 
       {/* Hitmarker X */}
       {showHitmarker && (
-        <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
-          <svg width="34" height="34" viewBox="0 0 34 34">
+        <div
+          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+          style={{ transform: `translate(-50%, -50%) scale(${hitScale.toFixed(2)})` }}
+        >
+          <svg width="36" height="36" viewBox="0 0 36 36">
             <g
               stroke={
                 hud.hitmarkerType === 'kill'
@@ -442,21 +471,46 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                   ? '#ef4444'
                   : '#f8fafc'
               }
-              strokeWidth={hud.hitmarkerType === 'kill' ? '2.8' : '2.2'}
+              strokeWidth={hud.hitmarkerType === 'kill' ? '2.9' : '2.2'}
               strokeLinecap="round"
             >
-              <line x1="6" y1="6" x2="12" y2="12" />
-              <line x1="28" y1="6" x2="22" y2="12" />
-              <line x1="6" y1="28" x2="12" y2="22" />
-              <line x1="28" y1="28" x2="22" y2="22" />
+              <line x1="6" y1="6" x2="13" y2="13" />
+              <line x1="30" y1="6" x2="23" y2="13" />
+              <line x1="6" y1="30" x2="13" y2="23" />
+              <line x1="30" y1="30" x2="23" y2="23" />
             </g>
+            {(hud.hitmarkerType === 'kill' || hud.hitmarkerType === 'head') && (
+              <circle
+                cx="18"
+                cy="18"
+                r="14"
+                fill="none"
+                stroke={hud.hitmarkerType === 'kill' ? '#fbbf24' : '#f87171'}
+                strokeWidth="1.2"
+                strokeDasharray="4 6"
+                opacity="0.75"
+              />
+            )}
           </svg>
         </div>
       )}
 
-      {/* Elimination Confirmation Banner */}
-      {hud.lastEliminatedName && performance.now() - hud.hitmarkerTime < 1400 && (
-        <div className="absolute left-1/2 top-[58%] -translate-x-1/2 text-center">
+      {/* Elimination & Multi-Kill Confirmation Banner */}
+      {hud.lastEliminatedName && performance.now() - hud.hitmarkerTime < 1500 && (
+        <div className="absolute left-1/2 top-[58%] -translate-x-1/2 text-center flex flex-col items-center gap-1">
+          {hud.lastKillBonusLabel && (
+            <div
+              className={`px-2.5 py-0.5 rounded font-mono text-[11px] font-bold tracking-wider uppercase whitespace-nowrap ${
+                hud.multiKillCount >= 2
+                  ? 'bg-amber-500 text-slate-950 shadow-lg'
+                  : hud.lastEliminatedHeadshot
+                  ? 'bg-red-500/90 text-white'
+                  : 'bg-[#0c111a]/90 border border-slate-700 text-emerald-300'
+              }`}
+            >
+              {hud.lastKillBonusLabel}
+            </div>
+          )}
           <div className="px-3 py-1 rounded bg-[#0c111a]/90 border border-amber-500/45 text-xs font-medium text-amber-300 whitespace-nowrap">
             Eliminated <span className="text-white font-semibold">{hud.lastEliminatedName}</span>
             {hud.lastEliminatedHeadshot ? ' · Headshot' : ''}
@@ -674,6 +728,16 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
             >
               {muted ? <VolumeX className="w-4 h-4 text-slate-400" /> : <Volume2 className="w-4 h-4" />}
             </button>
+            {onToggleFullscreen && (
+              <button
+                type="button"
+                onClick={onToggleFullscreen}
+                className="min-w-[36px] min-h-[36px] sm:min-w-[40px] sm:min-h-[40px] rounded-lg bg-[#0b0f17]/88 border border-slate-700/80 text-slate-200 hover:bg-slate-800 flex items-center justify-center transition-colors cursor-pointer"
+                aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+              >
+                {isFullscreen ? <Minimize2 className="w-4 h-4 text-amber-400" /> : <Maximize2 className="w-4 h-4" />}
+              </button>
+            )}
             <button
               type="button"
               onClick={onPause}
@@ -841,21 +905,72 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
         </div>
       )}
 
-      {/* Respawn Banner */}
+      {/* Respawn & Zombie Last-Stand Revive Banner */}
       {!hud.isAlive && (
-        <div className="absolute inset-x-0 top-1/3 flex justify-center">
-          <div className="px-6 py-4 rounded-lg bg-[#0b0f17]/92 border border-red-500/40 text-center shadow-xl">
-            <div className="font-display text-lg font-bold text-white">
-              {hud.matchMode === 'zombies' && hud.zombies && hud.zombies.livesLeft <= 0
-                ? 'Downed'
-                : 'Eliminated'}
+        <div className="absolute inset-x-0 top-1/4 flex justify-center px-4 pointer-events-auto">
+          {hud.matchMode === 'zombies' &&
+          hud.zombies &&
+          hud.zombies.livesLeft <= 0 &&
+          hud.adPerks.revivesUsed < hud.adPerks.revivesMax ? (
+            <div className="w-full max-w-sm px-5 py-4 rounded-xl bg-[#0b0f17]/95 border border-lime-500/50 text-center shadow-2xl space-y-3">
+              <div>
+                <div className="text-[11px] font-mono uppercase tracking-wider text-lime-400">
+                  Emergency Medevac · Wave {hud.zombies.wave}
+                </div>
+                <div className="font-display text-xl font-bold text-white mt-0.5">
+                  {hud.zombies.lastStandTimer > 0 ? 'Last Stand — Squad Down' : 'Downed'}
+                </div>
+                <div className="font-mono text-xs text-slate-300 mt-1 tabular-nums">
+                  {hud.zombies.lastStandTimer > 0
+                    ? `Horde closes in ${hud.zombies.lastStandTimer.toFixed(1)}s`
+                    : 'Waiting for squad wave clear or emergency revive'}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  disabled={adBusy}
+                  onClick={onReviveZombie}
+                  className="w-full min-h-[44px] flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-lime-500 hover:bg-lime-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Flame className="w-4 h-4 shrink-0" />
+                  {adBusy
+                    ? 'Loading Poki Ad...'
+                    : `Watch Ad · Revive (+2 Lives & +1 Strike · ${
+                        hud.adPerks.revivesMax - hud.adPerks.revivesUsed
+                      } left)`}
+                </button>
+                {hud.zombies.lastStandTimer > 0 && (
+                  <button
+                    type="button"
+                    disabled={adBusy}
+                    onClick={onGiveUpLastStand}
+                    className="w-full min-h-[40px] px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    End Wave Attempt
+                  </button>
+                )}
+              </div>
+
+              {adStatusMessage && (
+                <div className="text-[11px] font-mono text-cyan-300">{adStatusMessage}</div>
+              )}
             </div>
-            <div className="font-mono text-sm text-slate-300 mt-1 tabular-nums">
-              {hud.matchMode === 'zombies' && hud.zombies && hud.zombies.livesLeft <= 0
-                ? 'Waiting for squad wave clear...'
-                : `Redeploying in ${hud.respawnTimer.toFixed(1)}s`}
+          ) : (
+            <div className="px-6 py-4 rounded-lg bg-[#0b0f17]/92 border border-red-500/40 text-center shadow-xl pointer-events-none">
+              <div className="font-display text-lg font-bold text-white">
+                {hud.matchMode === 'zombies' && hud.zombies && hud.zombies.livesLeft <= 0
+                  ? 'Downed'
+                  : 'Eliminated'}
+              </div>
+              <div className="font-mono text-sm text-slate-300 mt-1 tabular-nums">
+                {hud.matchMode === 'zombies' && hud.zombies && hud.zombies.livesLeft <= 0
+                  ? 'Waiting for squad wave clear...'
+                  : `Redeploying in ${hud.respawnTimer.toFixed(1)}s`}
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -1381,6 +1496,25 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
               )
             )}
           </div>
+
+          {/* Fading Opening Controls Quick-Hint Strip (Desktop Only) */}
+          {!isTouch &&
+            hud.isAlive &&
+            hud.matchElapsed < 8.5 &&
+            !hud.arsenal.isOpen &&
+            !showScoreboard &&
+            !isMounted &&
+            !inVehicle && (
+              <div
+                className="hidden sm:flex items-center gap-2 px-3 py-1 rounded bg-[#0b0f17]/88 border border-slate-700/75 text-[11px] font-mono text-slate-300 whitespace-nowrap transition-opacity duration-300"
+                style={{
+                  opacity: hud.matchElapsed > 7.2 ? Math.max(0, (8.5 - hud.matchElapsed) / 1.3) : 1,
+                }}
+              >
+                <span className="text-amber-300 font-semibold">Controls</span>
+                <span>WASD Move · Shift Sprint · LMB Fire · RMB Aim · R Reload · G Frag · E Mount/Vehicle · X Strike · Esc Pause</span>
+              </div>
+            )}
         </>
       )}
 

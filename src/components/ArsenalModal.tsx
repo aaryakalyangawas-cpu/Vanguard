@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Package, Search, Shield, X } from 'lucide-react';
+import { Check, Flame, Package, Search, Shield, X } from 'lucide-react';
 import { LoadoutSlots, WeaponCategory, WeaponId } from '../game/types';
 import { WEAPON_CATEGORIES, WEAPON_ORDER, WEAPONS } from '../game/weapons';
 import { WeaponArtwork } from './WeaponArtwork';
@@ -10,8 +10,12 @@ interface ArsenalModalProps {
   activeSlot: 0 | 1 | 2;
   carriedBelts: number;
   maxCarriedBelts: number;
+  dropsUsed: number;
+  dropsMax: number;
+  adBusy: boolean;
   onEquipSlot: (slotIndex: 0 | 1 | 2, weaponId: WeaponId) => void;
   onRefillBelts: () => void;
+  onAdOrdnanceDrop: () => void;
   onClose: () => void;
 }
 
@@ -27,8 +31,12 @@ export const ArsenalModal: React.FC<ArsenalModalProps> = ({
   activeSlot,
   carriedBelts,
   maxCarriedBelts,
+  dropsUsed,
+  dropsMax,
+  adBusy,
   onEquipSlot,
   onRefillBelts,
+  onAdOrdnanceDrop,
   onClose,
 }) => {
   const [targetSlot, setTargetSlot] = useState<0 | 1 | 2>(activeSlot);
@@ -68,17 +76,30 @@ export const ArsenalModal: React.FC<ArsenalModalProps> = ({
             <button
               type="button"
               onClick={onRefillBelts}
-              className="min-h-[40px] flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#121824] hover:bg-slate-800 border border-amber-500/50 text-amber-300 font-semibold text-xs transition-colors cursor-pointer"
+              className="min-h-[40px] flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#121824] hover:bg-slate-800 border border-amber-500/50 text-amber-300 font-semibold text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              <Package className="w-4 h-4" />
+              <Package className="w-4 h-4 shrink-0" />
               <span>
                 Heavy Belts ({carriedBelts}/{maxCarriedBelts})
               </span>
             </button>
             <button
               type="button"
+              disabled={adBusy || dropsUsed >= dropsMax}
+              onClick={onAdOrdnanceDrop}
+              className="min-h-[40px] flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/60 text-cyan-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Flame className="w-4 h-4 shrink-0" />
+              <span>
+                {adBusy
+                  ? 'Loading Ad...'
+                  : `Ad Drop · +2 Belts & +1 Strike (${Math.max(0, dropsMax - dropsUsed)}/${dropsMax})`}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={onClose}
-              className="min-h-[40px] flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer"
+              className="min-h-[40px] flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Check className="w-4 h-4" />
               Resupply &amp; Deploy

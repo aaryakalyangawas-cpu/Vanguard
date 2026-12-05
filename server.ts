@@ -199,7 +199,7 @@ async function startServer() {
 
   // API: Update Career Stats
   app.post('/api/auth/stats', (req, res) => {
-    const { email, killsDelta, deathsDelta, kills, deaths } = req.body || {};
+    const { email, killsDelta, deathsDelta, kills, deaths, skipMatchIncrement } = req.body || {};
     if (!email) return res.json({ ok: true });
     const acc = accounts.find((a) => a.email === String(email).trim().toLowerCase());
     if (!acc) return res.json({ ok: false });
@@ -207,7 +207,9 @@ async function startServer() {
     const dAdd = deathsDelta !== undefined ? Number(deathsDelta) : Number(deaths);
     acc.kills += Math.max(0, Number.isFinite(kAdd) ? kAdd : 0);
     acc.deaths += Math.max(0, Number.isFinite(dAdd) ? dAdd : 0);
-    acc.matches += 1;
+    if (!skipMatchIncrement) {
+      acc.matches += 1;
+    }
     saveAccounts(accounts);
     return res.json({
       ok: true,

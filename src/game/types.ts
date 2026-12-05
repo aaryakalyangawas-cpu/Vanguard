@@ -304,6 +304,27 @@ export interface GunGameHudState {
   leaderTier: number;
 }
 
+export type PokiRewardKind =
+  | 'airstrike_pack'
+  | 'juggernaut_lives'
+  | 'heavy_ordnance'
+  | 'medevac_supply'
+  | 'revive_lives';
+
+export interface LobbyAdPerks {
+  airstrikePack: boolean;
+  juggernaut: boolean;
+  heavyOrdnance: boolean;
+}
+
+export interface AdPerksHudState {
+  inMatchDropsUsed: number;
+  inMatchDropsMax: number;
+  revivesUsed: number;
+  revivesMax: number;
+  juggernautActive: boolean;
+}
+
 export interface ZombieHudState {
   wave: number;
   zombiesAlive: number;
@@ -313,6 +334,7 @@ export interface ZombieHudState {
   maxLives: number;
   totalZombieKills: number;
   brutesRemaining: number;
+  lastStandTimer: number;
 }
 
 export interface HudSnapshot {
@@ -348,6 +370,10 @@ export interface HudSnapshot {
   hitmarkerTime: number;
   lastEliminatedName: string | null;
   lastEliminatedHeadshot: boolean;
+  multiKillCount: number;
+  lastKillBonusLabel: string | null;
+  damageFlash: number;
+  matchElapsed: number;
   playerPos: { x: number; z: number; yaw: number };
   currentZone: { id: 'A' | 'B' | 'C'; name: string } | null;
   zones: ArenaZoneInfo[];
@@ -359,6 +385,7 @@ export interface HudSnapshot {
   winnerName: string | null;
   gunGame: GunGameHudState | null;
   zombies: ZombieHudState | null;
+  adPerks: AdPerksHudState;
   pointerLocked: boolean;
   isTouchDevice: boolean;
   touchControlsActive: boolean;

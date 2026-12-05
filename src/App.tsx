@@ -12,7 +12,14 @@ import { MobileControls } from './components/MobileControls';
 import { TacticalHud } from './components/TacticalHud';
 import { FpsEngine } from './game/FpsEngine';
 import { MAPS } from './game/arena';
-import { HudSnapshot, MatchConfig, PlayerAccount, WeaponId } from './game/types';
+import {
+  HudSnapshot,
+  LobbyAdPerks,
+  MatchConfig,
+  PlayerAccount,
+  PokiRewardKind,
+  WeaponId,
+} from './game/types';
 import { WEAPONS } from './game/weapons';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { pokiService } from './services/pokiSdk';
@@ -114,9 +121,29 @@ export default function App() {
   const configRef = useRef<MatchConfig>(config);
   configRef.current = config;
 
-  const [account, setAccount] = useState<PlayerAccount | null>(loadInitialAccount);
-  const [showAccountModal, setShowAccountModal] = useState<boolean>(() => !loadInitialAccount());
+  const [account, setAccount] = useState<PlayerAccount | null>(() => {
+    const existing = loadInitialAccount();
+    if (existing) return existing;
+    const guest: PlayerAccount = {
+      id: 'guest-local',
+      username: loadInitialConfig().username,
+      isGuest: true,
+      kills: 0,
+      deaths: 0,
+      matches: 0,
+    };
+    try {
+      localStorage.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(guest));
+    } catch {
+      // Ignore storage quota errors
+    }
+    return guest;
+  });
+  const [showAccountModal, setShowAccountModal] = useState<boolean>(false);
   const [showAndroidModal, setShowAndroidModal] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() =>
+    typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
+  );
 
   const { isInstallable, isInstalled, promptInstall } = usePWAInstall();
   const isOnline = useOnlineStatus();
@@ -125,7 +152,12 @@ export default function App() {
   const [showScoreboard, setShowScoreboard] = useState(false);
   const [inspecting3D, setInspecting3D] = useState(false);
   const [initError, setInitError] = useState<string | null>(null);
-  const [bonusAirstrikes, setBonusAirstrikes] = useState(0);
+  const [lobbyAdPerks, setLobbyAdPerks] = useState<LobbyAdPerks>({
+    airstrikePack: false,
+    juggernaut: false,
+    heavyOrdnance: false,
+  });
+  const [endStatsDoubled, setEndStatsDoubled] = useState(false);
   const [adBusy, setAdBusy] = useState(false);
   const [adStatusMessage, setAdStatusMessage] = useState<string | null>(null);
   const statsSubmittedForMatchRef = useRef(false);
@@ -138,6 +170,7 @@ export default function App() {
     void pokiService.init();
     const unsubAd = pokiService.onAdPlayingChange((playing) => {
       engineRef.current?.setAdMute(playing);
+      engineRef.current?.setAdPaused(playing);
     });
 
     let engine: FpsEngine | null = null;
@@ -164,6 +197,33 @@ export default function App() {
   useEffect(() => {
     pokiService.setGameplayActive(hud?.phase === 'playing' && !adBusy);
   }, [hud?.phase, adBusy]);
+
+  // Track Fullscreen state cleanly
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    try {
+      if (!document.fullscreenElement) {
+        const req = document.documentElement.requestFullscreen?.();
+        if (req && typeof req.catch === 'function') {
+          req.catch(() => {});
+        }
+      } else {
+        const ex = document.exitFullscreen?.();
+        if (ex && typeof ex.catch === 'function') {
+          ex.catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore iframe fullscreen restrictions
+    }
+  }, []);
 
   // Track Tab key for in-match scoreboard overlay
   useEffect(() => {
@@ -225,6 +285,7 @@ export default function App() {
     if (!hud) return;
     if (hud.phase === 'playing') {
       statsSubmittedForMatchRef.current = false;
+      setEndStatsDoubled(false);
       return;
     }
     if (hud.phase === 'ended' && !statsSubmittedForMatchRef.current && account && !account.isGuest && account.email) {
@@ -266,47 +327,181 @@ export default function App() {
       setShowAccountModal(false);
       setShowAndroidModal(false);
       setInspecting3D(false);
+      setAdStatusMessage(null);
 
       if (showCommercialBreak) {
         setAdBusy(true);
         await pokiService.showCommercialBreak({
-          onStart: () => engineRef.current?.setAdMute(true),
-          onEnd: () => engineRef.current?.setAdMute(false),
+          onStart: () => {
+            engineRef.current?.setAdMute(true);
+            engineRef.current?.setAdPaused(true);
+          },
+          onEnd: () => {
+            engineRef.current?.setAdMute(false);
+            engineRef.current?.setAdPaused(false);
+          },
         });
         setAdBusy(false);
       }
 
-      const bonus = bonusAirstrikes;
-      if (bonus > 0) setBonusAirstrikes(0);
-      engineRef.current?.startNewMatch(configRef.current, bonus);
+      const perks = lobbyAdPerks;
+      setLobbyAdPerks({ airstrikePack: false, juggernaut: false, heavyOrdnance: false });
+      setEndStatsDoubled(false);
+      engineRef.current?.startNewMatch(configRef.current, perks);
     },
-    [handleUpdateConfig, bonusAirstrikes]
+    [handleUpdateConfig, lobbyAdPerks]
   );
 
-  const handleWatchRewardedAd = useCallback(async () => {
-    if (adBusy) return;
+  const handleClaimLobbyPerk = useCallback(
+    async (perkKey: keyof LobbyAdPerks) => {
+      if (adBusy) return;
+      if (lobbyAdPerks[perkKey]) return;
+      const armedCount =
+        (lobbyAdPerks.airstrikePack ? 1 : 0) +
+        (lobbyAdPerks.juggernaut ? 1 : 0) +
+        (lobbyAdPerks.heavyOrdnance ? 1 : 0);
+      if (armedCount >= 2) {
+        setAdStatusMessage('Max 2 pre-match ad perks can be stacked per deployment.');
+        return;
+      }
+
+      setAdBusy(true);
+      setAdStatusMessage(null);
+      const result = await pokiService.showRewardedBreak({
+        onStart: () => {
+          engineRef.current?.setAdMute(true);
+          engineRef.current?.setAdPaused(true);
+        },
+        onEnd: () => {
+          engineRef.current?.setAdMute(false);
+          engineRef.current?.setAdPaused(false);
+        },
+      });
+      setAdBusy(false);
+
+      if (result.rewarded) {
+        setLobbyAdPerks((prev) => ({ ...prev, [perkKey]: true }));
+        if (perkKey === 'airstrikePack') {
+          setAdStatusMessage('Armed: +2 Bonus Air Strikes & 30s Opening UAV Recon!');
+        } else if (perkKey === 'juggernaut') {
+          setAdStatusMessage('Armed: 150 Over-Armor & +2 Bonus Zombie Lives!');
+        } else {
+          setAdStatusMessage('Armed: Heavy Ordnance (+2 Belts, +2 Frags & +50% Ammo)!');
+        }
+      } else if (result.blocked) {
+        setAdStatusMessage('Poki Ads require poki.com or an adblock-free browser.');
+      } else {
+        setAdStatusMessage('Ad closed early — finish the ad to arm that perk.');
+      }
+    },
+    [adBusy, lobbyAdPerks]
+  );
+
+  const handleWatchInMatchReward = useCallback(
+    async (kind: PokiRewardKind) => {
+      if (adBusy) return;
+      if (kind !== 'revive_lives' && hud && hud.adPerks.inMatchDropsUsed >= hud.adPerks.inMatchDropsMax) {
+        setAdStatusMessage('Match supply drop limit reached (3/3).');
+        return;
+      }
+      if (kind === 'revive_lives' && hud && hud.adPerks.revivesUsed >= hud.adPerks.revivesMax) {
+        setAdStatusMessage('Match emergency revive limit reached (2/2).');
+        return;
+      }
+
+      setAdBusy(true);
+      setAdStatusMessage(null);
+      const result = await pokiService.showRewardedBreak({
+        onStart: () => {
+          engineRef.current?.setAdMute(true);
+          engineRef.current?.setAdPaused(true);
+        },
+        onEnd: () => {
+          engineRef.current?.setAdMute(false);
+          engineRef.current?.setAdPaused(false);
+        },
+      });
+      setAdBusy(false);
+
+      if (result.rewarded) {
+        const applied = engineRef.current?.grantRewardedPerk(kind);
+        if (!applied) {
+          setAdStatusMessage('Reward limit reached for this match.');
+        } else if (kind === 'airstrike_pack') {
+          setAdStatusMessage('Air Support Ready: +2 Air Strikes & 30s UAV!');
+        } else if (kind === 'heavy_ordnance') {
+          setAdStatusMessage('Heavy Ordnance Delivered: +2 Belts, +2 Frags & +50% Ammo!');
+        } else if (kind === 'revive_lives') {
+          setAdStatusMessage('Medevac Revive Complete: +2 Lives & +1 Air Strike!');
+        } else {
+          setAdStatusMessage('Medevac Drop Delivered: 150 HP Over-Armor & Full Ammo!');
+        }
+      } else if (result.blocked) {
+        setAdStatusMessage('Poki Ads require poki.com or an adblock-free browser.');
+      } else {
+        setAdStatusMessage('Ad closed early — finish the ad to unlock the drop.');
+      }
+    },
+    [adBusy, hud]
+  );
+
+  const handleCancelLastStand = useCallback(() => {
+    engineRef.current?.cancelZombieLastStand();
+  }, []);
+
+  const handleDoubleMatchStats = useCallback(async () => {
+    if (adBusy || endStatsDoubled || !hud || hud.phase !== 'ended') return;
     setAdBusy(true);
     setAdStatusMessage(null);
     const result = await pokiService.showRewardedBreak({
-      onStart: () => engineRef.current?.setAdMute(true),
-      onEnd: () => engineRef.current?.setAdMute(false),
+      onStart: () => {
+        engineRef.current?.setAdMute(true);
+        engineRef.current?.setAdPaused(true);
+      },
+      onEnd: () => {
+        engineRef.current?.setAdMute(false);
+        engineRef.current?.setAdPaused(false);
+      },
     });
     setAdBusy(false);
 
     if (result.rewarded) {
-      if (hud?.phase === 'paused') {
-        engineRef.current?.grantRewardedSupplyDrop();
-        setAdStatusMessage('Supply Drop delivered: Full HP, Full Ammo & +1 Airstrike!');
-      } else {
-        setBonusAirstrikes(2);
-        setAdStatusMessage('Supply Drop Ready: +2 Airstrike Charges for your next match!');
+      setEndStatsDoubled(true);
+      const selfEntry = hud.scoreboard.find((e) => e.isPlayer);
+      const bonusKills = selfEntry?.kills ?? 0;
+      if (account && !account.isGuest && account.email && bonusKills > 0) {
+        void fetch('/api/auth/stats', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: account.email,
+            killsDelta: bonusKills,
+            deathsDelta: 0,
+            skipMatchIncrement: true,
+          }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data) => {
+            if (data?.account) {
+              setAccount(data.account as PlayerAccount);
+              try {
+                localStorage.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(data.account));
+              } catch {
+                // ignore
+              }
+            }
+          })
+          .catch(() => {
+            // ignore
+          });
       }
+      setAdStatusMessage(`2× Career Boost Applied (+${bonusKills} Bonus Kills)!`);
     } else if (result.blocked) {
       setAdStatusMessage('Poki Ads require poki.com or an adblock-free browser.');
     } else {
-      setAdStatusMessage('Ad closed early — finish the ad to unlock Supply Drop.');
+      setAdStatusMessage('Ad closed early — finish the ad to claim 2× Career Kills.');
     }
-  }, [adBusy, hud?.phase]);
+  }, [adBusy, endStatsDoubled, hud, account]);
 
   const handleResumeMatch = useCallback(() => {
     engineRef.current?.resumeMatch();
@@ -457,11 +652,17 @@ export default function App() {
           hud={hud}
           showScoreboard={showScoreboard}
           muted={config.muted}
+          isFullscreen={isFullscreen}
+          adBusy={adBusy}
+          adStatusMessage={adStatusMessage}
           onRequestLock={handleRequestLock}
           onPause={handlePauseMatch}
           onToggleScoreboard={handleToggleScoreboard}
           onToggleMute={handleToggleMute}
+          onToggleFullscreen={handleToggleFullscreen}
           onSelectSlot={handleSelectSlot}
+          onReviveZombie={() => void handleWatchInMatchReward('revive_lives')}
+          onGiveUpLastStand={handleCancelLastStand}
         />
       )}
 
@@ -472,8 +673,12 @@ export default function App() {
           activeSlot={hud.activeSlot}
           carriedBelts={hud.carriedBelts}
           maxCarriedBelts={hud.maxCarriedBelts}
+          dropsUsed={hud.adPerks.inMatchDropsUsed}
+          dropsMax={hud.adPerks.inMatchDropsMax}
+          adBusy={adBusy}
           onEquipSlot={handleEquipArsenal}
           onRefillBelts={handleRefillBelts}
+          onAdOrdnanceDrop={() => void handleWatchInMatchReward('heavy_ordnance')}
           onClose={handleCloseArsenal}
         />
       )}
@@ -497,8 +702,13 @@ export default function App() {
           onOpenAccount={() => setShowAccountModal(true)}
           onOpenAndroidApp={() => setShowAndroidModal(true)}
           isAppInstalled={isInstalled}
-          onWatchRewardedAd={() => void handleWatchRewardedAd()}
-          bonusAirstrikes={bonusAirstrikes}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={handleToggleFullscreen}
+          lobbyAdPerks={lobbyAdPerks}
+          onClaimLobbyPerk={(perkKey) => void handleClaimLobbyPerk(perkKey)}
+          onWatchInMatchReward={(kind) => void handleWatchInMatchReward(kind)}
+          onDoubleMatchStats={() => void handleDoubleMatchStats()}
+          endStatsDoubled={endStatsDoubled}
           adBusy={adBusy}
           adStatusMessage={adStatusMessage}
           onUpdateConfig={handleUpdateConfig}

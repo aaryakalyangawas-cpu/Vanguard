@@ -16,6 +16,8 @@ declare global {
   }
 }
 
+const COMMERCIAL_COOLDOWN_MS = 90_000;
+
 class PokiSdkService {
   private initialized = false;
   private initPromise: Promise<boolean> | null = null;
@@ -23,6 +25,7 @@ class PokiSdkService {
   private loadingFinishedSent = false;
   private gameplayActive = false;
   private adPlaying = false;
+  private lastCommercialBreakAt = 0;
   private adListeners = new Set<(playing: boolean) => void>();
 
   public isAvailable(): boolean {
@@ -31,6 +34,11 @@ class PokiSdkService {
 
   public isAdPlaying(): boolean {
     return this.adPlaying;
+  }
+
+  public getCommercialCooldownRemaining(): number {
+    if (!this.lastCommercialBreakAt) return 0;
+    return Math.max(0, Math.ceil((COMMERCIAL_COOLDOWN_MS - (Date.now() - this.lastCommercialBreakAt)) / 1000));
   }
 
   public onAdPlayingChange(listener: (playing: boolean) => void): () => void {
@@ -102,7 +110,7 @@ class PokiSdkService {
   public async showCommercialBreak(hooks?: {
     onStart?: () => void;
     onEnd?: () => void;
-  }): Promise<void> {
+  }): Promise<boolean> {
     await this.init();
     const wasGameplay = this.gameplayActive;
     if (wasGameplay) {
@@ -110,21 +118,30 @@ class PokiSdkService {
     }
 
     if (!window.PokiSDK || !this.sdkAvailable) {
-      return;
+      return false;
+    }
+
+    const now = Date.now();
+    if (this.lastCommercialBreakAt > 0 && now - this.lastCommercialBreakAt < COMMERCIAL_COOLDOWN_MS) {
+      return false;
     }
 
     this.setAdPlaying(true);
     hooks?.onStart?.();
+    let shown = false;
     try {
       await window.PokiSDK.commercialBreak(() => {
         // Poki callback invoked right before ad renders
       });
+      this.lastCommercialBreakAt = Date.now();
+      shown = true;
     } catch {
       // Adblock or skipped; proceed cleanly
     } finally {
       this.setAdPlaying(false);
       hooks?.onEnd?.();
     }
+    return shown;
   }
 
   public async showRewardedBreak(hooks?: {
