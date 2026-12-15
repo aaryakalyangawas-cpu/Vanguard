@@ -689,16 +689,25 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
             )}
             {hud.mode === 'multiplayer' && (
               <span
-                className={`px-1.5 sm:px-2 py-0.5 rounded border font-mono flex items-center gap-1 ${
+                className={`px-1.5 sm:px-2 py-0.5 rounded border font-mono tabular-nums flex items-center gap-1 ${
                   hud.mpConnected
                     ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                    : hud.mpStatus === 'unavailable'
+                    ? 'bg-rose-500/15 border-rose-500/45 text-rose-300'
                     : 'bg-amber-500/15 border-amber-500/45 text-amber-300'
                 }`}
               >
                 <Users className="w-3 h-3" />
                 <span>{hud.mpHumanCount}</span>
                 <span className="hidden sm:inline">
-                  · {hud.mpConnected ? `LIVE (${hud.roomId})` : 'CONNECTING...'}
+                  ·{' '}
+                  {hud.mpConnected
+                    ? `LIVE (${hud.roomId})${hud.mpPingMs !== null ? ` · ${hud.mpPingMs}ms` : ''}`
+                    : hud.mpStatus === 'unavailable'
+                    ? 'WS OFFLINE'
+                    : hud.mpStatus === 'reconnecting'
+                    ? 'RECONNECTING...'
+                    : 'CONNECTING...'}
                 </span>
               </span>
             )}

@@ -30,7 +30,12 @@ import {
 } from 'lucide-react';
 import { GUN_GAME_LADDER } from '../game/FpsEngine';
 import { MAP_ORDER, MAPS } from '../game/arena';
-import { fetchActiveRooms } from '../game/multiplayer';
+import {
+  BackendProbeResult,
+  getMultiplayerServerOverride,
+  probeMultiplayerBackend,
+  setMultiplayerServerOverride,
+} from '../game/multiplayer';
 import {
   Difficulty,
   HudSnapshot,
@@ -161,6 +166,9 @@ export const GameMenus: React.FC<GameMenusProps> = ({
   const [weaponQuery, setWeaponQuery] = useState('');
   const [rooms, setRooms] = useState<MultiplayerRoomSummary[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(false);
+  const [backendProbe, setBackendProbe] = useState<BackendProbeResult | null>(null);
+  const [serverUrlInput, setServerUrlInput] = useState(() => getMultiplayerServerOverride());
+  const [showServerConfig, setShowServerConfig] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
 
   const dragPointerRef = useRef<{ id: number; x: number; y: number } | null>(null);
@@ -168,8 +176,9 @@ export const GameMenus: React.FC<GameMenusProps> = ({
   const refreshRooms = useCallback(async () => {
     setLoadingRooms(true);
     try {
-      const list = await fetchActiveRooms();
-      setRooms(list);
+      const probe = await probeMultiplayerBackend();
+      setBackendProbe(probe);
+      setRooms(probe.rooms);
     } finally {
       setLoadingRooms(false);
     }
@@ -1445,13 +1454,85 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                   {/* Room Config */}
                   <div className="lg:col-span-5 rounded-lg bg-[#121824] border border-slate-800 p-4 space-y-3.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <h2 className="font-display text-base font-semibold text-white flex items-center gap-2">
                         <Globe className="w-4 h-4 text-sky-400" />
                         Host or Join Room
                       </h2>
-                      <span className="text-[11px] font-mono text-emerald-400">Live WebSocket</span>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`text-[11px] font-mono tabular-nums ${
+                            backendProbe === null
+                              ? 'text-slate-400'
+                              : backendProbe.statefulWs
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          {backendProbe === null
+                            ? 'Probing WS...'
+                            : backendProbe.statefulWs
+                            ? `WS Ready · ${backendProbe.latencyMs ?? 1}ms`
+                            : 'WS Offline'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowServerConfig((v) => !v)}
+                          className="px-2 py-0.5 rounded bg-[#0d121c] hover:bg-slate-800 border border-slate-700 text-[10px] font-mono text-slate-300 cursor-pointer"
+                        >
+                          Server
+                        </button>
+                      </div>
                     </div>
+
+                    {(showServerConfig || (backendProbe !== null && !backendProbe.statefulWs)) && (
+                      <div className="p-2.5 rounded-md bg-[#0d121c] border border-slate-700/80 space-y-2">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-slate-200">Multiplayer Server URL</span>
+                          <span className="font-mono text-[10px] text-slate-400 truncate max-w-[170px]">
+                            {backendProbe?.endpoint || window.location.origin}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={serverUrlInput}
+                            onChange={(e) => setServerUrlInput(e.target.value)}
+                            placeholder="https://your-node-host.wasmer.app (blank = Same Host)"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-[#121824] border border-slate-700 focus:border-sky-400 focus:outline-none text-[11px] font-mono text-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const applied = setMultiplayerServerOverride(serverUrlInput);
+                              setServerUrlInput(applied);
+                              void refreshRooms();
+                            }}
+                            className="px-2.5 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold cursor-pointer whitespace-nowrap"
+                          >
+                            Apply
+                          </button>
+                          {serverUrlInput && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMultiplayerServerOverride('');
+                                setServerUrlInput('');
+                                void refreshRooms();
+                              }}
+                              className="px-2 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer"
+                            >
+                              Auto
+                            </button>
+                          )}
+                        </div>
+                        {backendProbe !== null && !backendProbe.statefulWs && (
+                          <p className="text-[11px] text-amber-300/95 leading-snug">
+                            No live WebSocket server responded on this host. If deployed as static files (e.g., Wasmer Static or Poki CDN), deploy <span className="font-mono">node server.ts</span> on a Node host with WebSockets enabled and enter its URL above.
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-2 gap-2.5">
                       <div>
@@ -1600,7 +1681,11 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                         type="button"
                         onClick={() => {
                           const rid = (config.roomId || 'alpha-1').trim() || 'alpha-1';
-                          void pokiService.getShareableUrl({ room: rid }).then((url) => {
+                          const serverOverride = getMultiplayerServerOverride();
+                          const params: Record<string, string> = serverOverride
+                            ? { room: rid, server: serverOverride }
+                            : { room: rid };
+                          void pokiService.getShareableUrl(params).then((url) => {
                             void navigator.clipboard?.writeText(url).then(() => {
                               setCopiedInvite(true);
                               window.setTimeout(() => setCopiedInvite(false), 2200);
@@ -1631,7 +1716,17 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                       </button>
                     </div>
 
-                    {rooms.length === 0 ? (
+                    {backendProbe !== null && !backendProbe.statefulWs ? (
+                      <div className="flex-1 flex flex-col items-center justify-center py-8 px-4 text-center border border-dashed border-rose-500/40 bg-rose-950/15 rounded-lg">
+                        <Globe className="w-8 h-8 text-rose-400 mb-2" />
+                        <div className="text-sm font-semibold text-rose-200">
+                          WebSocket Multiplayer Backend Unreachable
+                        </div>
+                        <p className="text-xs text-slate-300 mt-1.5 max-w-md leading-relaxed">
+                          This origin is not answering <span className="font-mono text-amber-300">/api/health</span> &amp; <span className="font-mono text-amber-300">/ws</span>. On Wasmer, deploy as a stateful Node app (<span className="font-mono">npm run build &amp;&amp; npm start</span>) instead of static-only hosting, or paste your WebSocket server URL in the <span className="font-semibold text-white">Server</span> field on the left.
+                        </p>
+                      </div>
+                    ) : rooms.length === 0 ? (
                       <div className="flex-1 flex flex-col items-center justify-center py-10 text-center border border-dashed border-slate-800 rounded-lg">
                         <Globe className="w-8 h-8 text-slate-600 mb-2" />
                         <div className="text-sm font-medium text-slate-300">No active human rooms yet</div>
@@ -1670,11 +1765,11 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                                     : 'Humans Only'}
                                 </span>
                               </div>
-                              <div className="text-xs text-slate-400 mt-1 font-mono">
+                              <div className="text-xs text-slate-400 mt-1 font-mono tabular-nums">
                                 {rm.matchMode === 'zombies'
                                   ? `Wave ${rm.zombieWave || 1} · ${rm.blueScore} Infected Slain`
                                   : rm.matchMode === 'tdm'
-                                  ? `Score: ${rm.blueScore} - ${rm.redScore} / ${rm.scoreLimit}`
+                                  ? `Score: ${rm.blueScore} - ${rm.redScore} / ${rm.scoreLimit} · Blue ${rm.blueCount ?? 0} vs Red ${rm.redCount ?? 0}`
                                   : `Target: ${rm.matchMode === 'gun_game' ? '18 Tiers' : `${rm.scoreLimit} Kills`}`}{' '}
                                 · {rm.humanCount}/{rm.maxHumans} Players
                               </div>
@@ -1804,6 +1899,11 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                 {formatMatchModeLabel(hud.matchMode)}
                 {hud.matchMode === 'zombies' && hud.zombies ? ` · Wave ${hud.zombies.wave}` : ''} · Adjust sensitivity or resume combat
               </p>
+              {hud.mode === 'multiplayer' && hud.mpStatus === 'unavailable' && (
+                <div className="mt-2 px-3 py-1.5 rounded-md bg-rose-500/15 border border-rose-500/40 text-[11px] text-rose-200">
+                  Multiplayer WebSocket server is unreachable. Return to Lobby to set a custom WS Server URL or switch to Solo.
+                </div>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
               <button

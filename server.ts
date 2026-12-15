@@ -3,9 +3,8 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const ACCOUNTS_FILE = path.join(DATA_DIR, 'accounts.json');
@@ -59,6 +58,13 @@ interface RoomVehicleState {
   seats: Record<number, string>;
 }
 
+interface RoomTrench {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+}
+
 interface MultiplayerRoom {
   roomId: string;
   mapId: string;
@@ -73,6 +79,10 @@ interface MultiplayerRoom {
   timeRemaining: number;
   players: Map<string, RoomPlayer>;
   vehicles: Map<string, RoomVehicleState>;
+  destroyedWalls: Set<string>;
+  destroyedBarrels: Set<string>;
+  destroyedMounts: Set<string>;
+  trenches: RoomTrench[];
   createdAt: number;
 }
 
@@ -117,7 +127,19 @@ function sanitizeUsername(raw: unknown): string {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json());
+
+  // Allow cross-origin requests from static hosts (e.g., Wasmer Static / Poki CDN) to standalone WS backend
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      return res.sendStatus(204);
+    }
+    return next();
+  });
 
   let accounts = loadAccounts();
   const rooms = new Map<string, MultiplayerRoom>();
@@ -126,6 +148,9 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      mode: 'stateful-ws',
+      wsPath: '/ws',
+      uptimeSec: Math.round(process.uptime()),
       rooms: rooms.size,
       accounts: accounts.length,
     });
@@ -227,19 +252,29 @@ async function startServer() {
 
   // API: Active Multiplayer Rooms
   app.get('/api/rooms', (_req, res) => {
-    const list = Array.from(rooms.values()).map((r) => ({
-      roomId: r.roomId,
-      mapId: r.mapId,
-      matchMode: r.matchMode,
-      teamSize: r.teamSize,
-      scoreLimit: r.scoreLimit,
-      botFill: r.botFill,
-      humanCount: r.players.size,
-      maxHumans: 20,
-      blueScore: r.blueScore,
-      redScore: r.redScore,
-      zombieWave: r.zombieWave,
-    }));
+    const list = Array.from(rooms.values()).map((r) => {
+      let blueCount = 0;
+      let redCount = 0;
+      for (const pl of r.players.values()) {
+        if (pl.team === 'red') redCount += 1;
+        else blueCount += 1;
+      }
+      return {
+        roomId: r.roomId,
+        mapId: r.mapId,
+        matchMode: r.matchMode,
+        teamSize: r.teamSize,
+        scoreLimit: r.scoreLimit,
+        botFill: r.botFill,
+        humanCount: r.players.size,
+        blueCount,
+        redCount,
+        maxHumans: 20,
+        blueScore: r.blueScore,
+        redScore: r.redScore,
+        zombieWave: r.zombieWave,
+      };
+    });
     res.json({ rooms: list });
   });
 
@@ -307,6 +342,8 @@ async function startServer() {
     });
   };
 
+  const aliveSockets = new WeakMap<WebSocket, boolean>();
+
   // Periodic room timer & state sync (20 Hz)
   setInterval(() => {
     for (const [roomId, room] of rooms) {
@@ -314,14 +351,40 @@ async function startServer() {
         rooms.delete(roomId);
         continue;
       }
-      room.timeRemaining = Math.max(0, room.timeRemaining - 0.05);
+      if (room.matchMode !== 'zombies') {
+        room.timeRemaining = Math.max(0, room.timeRemaining - 0.05);
+      }
       broadcastSnapshot(room);
     }
   }, 50);
 
+  // Protocol-level WebSocket heartbeat so edge proxies (Wasmer / Cloudflare / Nginx) keep sockets healthy and drop dead peers
+  setInterval(() => {
+    for (const client of wss.clients) {
+      if (aliveSockets.get(client) === false) {
+        try {
+          client.terminate();
+        } catch {
+          // Ignore
+        }
+        continue;
+      }
+      aliveSockets.set(client, false);
+      try {
+        client.ping();
+      } catch {
+        // Ignore
+      }
+    }
+  }, 20000);
+
   wss.on('connection', (ws) => {
     const clientId = `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     let currentRoom: MultiplayerRoom | null = null;
+    aliveSockets.set(ws, true);
+    ws.on('pong', () => {
+      aliveSockets.set(ws, true);
+    });
 
     ws.send(JSON.stringify({ type: 'welcome', playerId: clientId }));
 
@@ -364,12 +427,19 @@ async function startServer() {
           room.winnerName = null;
           room.zombieWave = 1;
           room.timeRemaining = 360;
+          room.vehicles.clear();
+          room.destroyedWalls.clear();
+          room.destroyedBarrels.clear();
+          room.destroyedMounts.clear();
+          room.trenches = [];
           for (const existingPlayer of room.players.values()) {
             existingPlayer.kills = 0;
             existingPlayer.deaths = 0;
             existingPlayer.gunGameTier = 0;
             existingPlayer.health = 100;
             existingPlayer.alive = true;
+            existingPlayer.vehicleId = null;
+            existingPlayer.vehicleSeat = null;
           }
         }
         if (!room) {
@@ -398,6 +468,10 @@ async function startServer() {
             timeRemaining: 360,
             players: new Map(),
             vehicles: new Map(),
+            destroyedWalls: new Set(),
+            destroyedBarrels: new Set(),
+            destroyedMounts: new Set(),
+            trenches: [],
             createdAt: Date.now(),
           };
           rooms.set(roomId, room);
@@ -439,12 +513,17 @@ async function startServer() {
           JSON.stringify({
             type: 'joined',
             playerId: clientId,
+            team,
             roomId: room.roomId,
             mapId: room.mapId,
             matchMode: room.matchMode,
             teamSize: room.teamSize,
             scoreLimit: room.scoreLimit,
             botFill: room.botFill,
+            destroyedWalls: Array.from(room.destroyedWalls),
+            destroyedBarrels: Array.from(room.destroyedBarrels),
+            destroyedMounts: Array.from(room.destroyedMounts),
+            trenches: room.trenches,
           })
         );
         broadcastSnapshot(room);
@@ -542,7 +621,7 @@ async function startServer() {
               veh.health = Number(vt.health ?? veh.health);
               veh.destroyed = Boolean(vt.destroyed);
             }
-            if (self.vehicleSeat === 1 || (self.vehicleSeat === 0 && Number(vt.turretYaw) !== undefined)) {
+            if (self.vehicleSeat === 1 || (self.vehicleSeat === 0 && vt.turretYaw !== undefined)) {
               veh.turretYaw = Number(vt.turretYaw) || 0;
               veh.turretPitch = Number(vt.turretPitch) || 0;
             }
@@ -594,6 +673,9 @@ async function startServer() {
               }
             } else if (currentRoom.matchMode === 'gun_game') {
               self.gunGameTier += 1;
+              if (self.gunGameTier >= 18 && !currentRoom.winnerName) {
+                currentRoom.winnerName = self.username;
+              }
             }
           }
           broadcastRoom(currentRoom, {
@@ -626,7 +708,9 @@ async function startServer() {
           if (msg.gunGameTier !== undefined) {
             self.gunGameTier = Math.max(self.gunGameTier, Number(msg.gunGameTier) || 0);
           }
-          if (currentRoom.matchMode === 'ffa' && self.kills >= currentRoom.scoreLimit && !currentRoom.winnerName) {
+          if (currentRoom.matchMode === 'gun_game' && self.gunGameTier >= 18 && !currentRoom.winnerName) {
+            currentRoom.winnerName = self.username;
+          } else if (currentRoom.matchMode === 'ffa' && self.kills >= currentRoom.scoreLimit && !currentRoom.winnerName) {
             currentRoom.winnerName = self.username;
           }
         }
@@ -671,13 +755,18 @@ async function startServer() {
       }
 
       if (msg.type === 'wall_hit') {
+        const wallId = String(msg.wallId || '');
+        const wallDamage = Math.max(0, Math.min(800, Number(msg.damage) || 0));
+        if (wallId && wallDamage >= 350) {
+          currentRoom.destroyedWalls.add(wallId);
+        }
         broadcastRoom(
           currentRoom,
           {
             type: 'remote_wall_damage',
             playerId: clientId,
-            wallId: String(msg.wallId || ''),
-            damage: Math.max(0, Math.min(800, Number(msg.damage) || 0)),
+            wallId,
+            damage: wallDamage,
           },
           clientId
         );
@@ -685,13 +774,18 @@ async function startServer() {
       }
 
       if (msg.type === 'barrel_hit') {
+        const barrelId = String(msg.barrelId || '');
+        const barrelDmg = Math.max(0, Math.min(500, Number(msg.damage) || 0));
+        if (barrelId && barrelDmg >= 45) {
+          currentRoom.destroyedBarrels.add(barrelId);
+        }
         broadcastRoom(
           currentRoom,
           {
             type: 'remote_barrel_damage',
             playerId: clientId,
-            barrelId: String(msg.barrelId || ''),
-            damage: Math.max(0, Math.min(500, Number(msg.damage) || 0)),
+            barrelId,
+            damage: barrelDmg,
           },
           clientId
         );
@@ -699,12 +793,14 @@ async function startServer() {
       }
 
       if (msg.type === 'mount_destroy') {
+        const mountId = String(msg.mountId || '');
+        if (mountId) currentRoom.destroyedMounts.add(mountId);
         broadcastRoom(
           currentRoom,
           {
             type: 'remote_mount_destroy',
             playerId: clientId,
-            mountId: String(msg.mountId || ''),
+            mountId,
           },
           clientId
         );
@@ -712,12 +808,14 @@ async function startServer() {
       }
 
       if (msg.type === 'mount_repair') {
+        const mountId = String(msg.mountId || '');
+        if (mountId) currentRoom.destroyedMounts.delete(mountId);
         broadcastRoom(
           currentRoom,
           {
             type: 'remote_mount_repair',
             playerId: clientId,
-            mountId: String(msg.mountId || ''),
+            mountId,
           },
           clientId
         );
@@ -738,15 +836,20 @@ async function startServer() {
       }
 
       if (msg.type === 'trench_dig') {
+        const trench: RoomTrench = {
+          x: Number(msg.x) || 0,
+          y: Number(msg.y) || 0,
+          z: Number(msg.z) || 0,
+          yaw: Number(msg.yaw) || 0,
+        };
+        currentRoom.trenches.push(trench);
+        if (currentRoom.trenches.length > 16) currentRoom.trenches.shift();
         broadcastRoom(
           currentRoom,
           {
             type: 'remote_trench_dig',
             playerId: clientId,
-            x: Number(msg.x) || 0,
-            y: Number(msg.y) || 0,
-            z: Number(msg.z) || 0,
-            yaw: Number(msg.yaw) || 0,
+            ...trench,
           },
           clientId
         );
@@ -769,10 +872,14 @@ async function startServer() {
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api/') || req.path === '/ws') {
+        return next();
+      }
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

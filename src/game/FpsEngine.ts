@@ -19,6 +19,7 @@ import { buildCombatantRig, buildZombieRig, CombatantRig } from './botModel';
 import {
   JoinedRoomInfo,
   MultiplayerClient,
+  MultiplayerStatus,
   RemoteAirstrikeMsg,
   RemoteBarrelDamageMsg,
   RemoteBeltPickupMsg,
@@ -312,7 +313,10 @@ export class FpsEngine {
   private mpClient = new MultiplayerClient();
   private mpConnected = false;
   private mpHumanCount = 1;
+  private mpPingMs: number | null = null;
+  private mpStatus: MultiplayerStatus = 'idle';
   private mpIsRoomHost = true;
+  private landingDip = 0;
   private adMuted = false;
   private adPaused = false;
   private inMatchDropsUsed = 0;
@@ -784,12 +788,15 @@ export class FpsEngine {
 
   private setupMultiplayerHandlers() {
     this.mpClient.setCallbacks({
-      onConnectionChange: (connected) => {
+      onConnectionChange: (connected, status, pingMs) => {
         this.mpConnected = connected;
+        this.mpStatus = status;
+        this.mpPingMs = pingMs;
         this.emitHud();
       },
       onJoined: (info: JoinedRoomInfo) => {
         this.mpConnected = true;
+        this.mpStatus = 'connected';
         const mapChanged = this.arena.mapId !== info.mapId;
         const rulesChanged =
           this.config.matchMode !== info.matchMode ||
@@ -802,6 +809,9 @@ export class FpsEngine {
         this.config.teamSize = info.teamSize;
         this.config.scoreLimit = info.scoreLimit;
         this.config.botFill = info.botFill;
+        if (info.team) {
+          this.config.playerTeam = info.team;
+        }
 
         if (mapChanged) {
           this.loadArena(info.mapId);
@@ -812,6 +822,41 @@ export class FpsEngine {
         this.applySceneAtmosphere(this.isZombieMode());
         if (mapChanged || rulesChanged) {
           this.setupMatchActors();
+        }
+        if (info.team && this.player) {
+          this.player.team = info.team;
+        }
+        // Apply late-joiner battlefield state (destroyed walls, barrels, mounts, and trenches)
+        if (info.destroyedWalls) {
+          for (const wallId of info.destroyedWalls) {
+            const wall = this.arena.destructibleWalls.find((w) => w.id === wallId);
+            if (wall && wall.stage < 3) {
+              this.damageDestructibleWall(wall, wall.maxHp + 10, wall.position, true);
+            }
+          }
+        }
+        if (info.destroyedBarrels) {
+          for (const barrelId of info.destroyedBarrels) {
+            const barrel = this.arena.barrels.find((b) => b.id === barrelId);
+            if (barrel && !barrel.destroyed) {
+              barrel.destroyed = true;
+              barrel.hp = 0;
+              barrel.meshGroup.visible = false;
+            }
+          }
+        }
+        if (info.destroyedMounts) {
+          for (const mountId of info.destroyedMounts) {
+            const mg = this.arena.mountedMgs.find((m) => m.id === mountId);
+            if (mg && !mg.destroyed) {
+              this.destroyMountedMg(mg, mg.position, undefined, 'Ordnance', true);
+            }
+          }
+        }
+        if (info.trenches) {
+          for (const tr of info.trenches) {
+            this.spawnDugTrench(new THREE.Vector3(tr.x, tr.y, tr.z), tr.yaw, true);
+          }
         }
         if (info.matchMode === 'gun_game' && this.player) {
           const w0 = GUN_GAME_LADDER[0];
@@ -1054,7 +1099,12 @@ export class FpsEngine {
     if (this.phase !== 'playing') return;
     const myId = this.mpClient.playerId;
 
-    if (msg.targetId === myId && this.player && this.player.alive) {
+    if (
+      msg.targetId === myId &&
+      this.player &&
+      this.player.alive &&
+      this.player.spawnShieldTimer <= 0
+    ) {
       this.player.health = Math.max(0, this.player.health - msg.damage);
       soundEngine.playDamageTaken();
       this.cameraShake = Math.min(0.85, this.cameraShake + msg.damage * 0.005);
@@ -1828,6 +1878,9 @@ export class FpsEngine {
       });
     } else {
       this.mpClient.disconnect();
+      this.mpConnected = false;
+      this.mpStatus = 'idle';
+      this.mpPingMs = null;
       this.mpHumanCount = 1;
     }
 
@@ -6498,6 +6551,10 @@ export class FpsEngine {
     p.position.y += p.velocity.y * dt;
     const floorY = groundHeightAt(p.position.x, p.position.z, p.position.y, this.arena);
     if (p.position.y <= floorY) {
+      if (!this.grounded && p.velocity.y < -4.2) {
+        this.landingDip = Math.min(0.18, Math.abs(p.velocity.y) * 0.012);
+        soundEngine.playMechanicalClick(92, 0.045);
+      }
       p.position.y = floorY;
       p.velocity.y = 0;
       this.grounded = true;
@@ -6505,6 +6562,7 @@ export class FpsEngine {
       this.grounded = false;
     }
 
+    this.landingDip = THREE.MathUtils.damp(this.landingDip, 0, 14, dt);
     this.recoilOffsetPitch = THREE.MathUtils.damp(this.recoilOffsetPitch, 0, 10, dt);
     this.recoilOffsetYaw = THREE.MathUtils.damp(this.recoilOffsetYaw, 0, 10, dt);
 
@@ -6530,7 +6588,7 @@ export class FpsEngine {
         ? Math.cos(this.walkBobPhase * 0.5) * 0.022 * bobMult
         : 0;
 
-    this.camera.position.set(p.position.x, p.position.y + 1.66 + bobY, p.position.z);
+    this.camera.position.set(p.position.x, p.position.y + 1.66 + bobY - this.landingDip, p.position.z);
     this.camera.rotation.set(
       THREE.MathUtils.clamp(p.pitch + this.recoilOffsetPitch + shakeY, -1.48, 1.48),
       p.yaw + this.recoilOffsetYaw + shakeX,
@@ -6555,13 +6613,14 @@ export class FpsEngine {
     this.weaponKickRotX = THREE.MathUtils.damp(this.weaponKickRotX, 0, 14, dt);
     this.boltKick = THREE.MathUtils.damp(this.boltKick, 0, 22, dt);
 
-    const vmTargetX = this.isAds ? 0 : 0.22 + bobX;
+    const isSprintingPose = wantsSprint && horizSpeed > 4.5 && !this.isReloading && !this.isAds;
+    const vmTargetX = this.isAds ? 0 : (isSprintingPose ? 0.16 : 0.22) + bobX;
     const vmTargetY = this.isAds
       ? spec.category === 'pistol'
         ? -0.092
         : -0.104
-      : -0.18 - Math.abs(bobY) * 0.45;
-    const vmTargetZ = (this.isAds ? -0.3 : -0.39) + this.weaponKickZ;
+      : (isSprintingPose ? -0.215 : -0.18) - Math.abs(bobY) * 0.45 - this.landingDip * 0.25;
+    const vmTargetZ = (this.isAds ? -0.3 : isSprintingPose ? -0.36 : -0.39) + this.weaponKickZ;
 
     const activeVm = this.getOrCreateViewmodel(this.activeWeapon);
     const hideVmInFullScope =
@@ -6589,9 +6648,11 @@ export class FpsEngine {
     );
     this.weaponPivot.position.z = THREE.MathUtils.damp(this.weaponPivot.position.z, vmTargetZ, 16, dt);
 
-    const targetRotX = this.isReloading ? -0.45 : this.weaponKickRotX;
-    const targetRotZ = this.isReloading ? 0.35 : 0;
+    const targetRotX = this.isReloading ? -0.45 : isSprintingPose ? -0.08 : this.weaponKickRotX;
+    const targetRotY = this.isReloading ? 0 : isSprintingPose ? 0.28 : 0;
+    const targetRotZ = this.isReloading ? 0.35 : isSprintingPose ? 0.22 : 0;
     this.weaponPivot.rotation.x = THREE.MathUtils.damp(this.weaponPivot.rotation.x, targetRotX, 14, dt);
+    this.weaponPivot.rotation.y = THREE.MathUtils.damp(this.weaponPivot.rotation.y, targetRotY, 12, dt);
     this.weaponPivot.rotation.z = THREE.MathUtils.damp(this.weaponPivot.rotation.z, targetRotZ, 14, dt);
 
     if (this.pumpAnimTimer > 0 && activeVm.pumpSlide) {
@@ -8752,6 +8813,8 @@ export class FpsEngine {
       roomId: this.config.roomId,
       mpConnected: this.mpConnected,
       mpHumanCount: this.mpHumanCount,
+      mpPingMs: this.mpPingMs,
+      mpStatus: this.mpStatus,
       blueScore: this.blueScore,
       redScore: this.redScore,
       scoreLimit: this.config.scoreLimit,

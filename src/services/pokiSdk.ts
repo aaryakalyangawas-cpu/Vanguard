@@ -17,6 +17,58 @@ declare global {
 }
 
 const COMMERCIAL_COOLDOWN_MS = 90_000;
+const POKI_SCRIPT_URL = 'https://game-cdn.poki.com/scripts/v2/poki-sdk.js';
+
+function isPokiDomain(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'poki.com' ||
+    host.endsWith('.poki.com') ||
+    host.endsWith('.poki-gdn.com') ||
+    host.endsWith('.poki.io') ||
+    host.endsWith('.poki-user-content.com')
+  );
+}
+
+function isPokiEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.PokiSDK) return true;
+  try {
+    if (isPokiDomain(window.location.hostname)) return true;
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get('poki') === '1') return true;
+    if (document.referrer) {
+      const refHost = new URL(document.referrer).hostname;
+      if (isPokiDomain(refHost)) return true;
+    }
+  } catch {
+    // Ignore malformed referrer/URL
+  }
+  return false;
+}
+
+function loadPokiSdkScript(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve(false);
+  }
+  if (window.PokiSDK) return Promise.resolve(true);
+
+  return new Promise((resolve) => {
+    const existing = document.querySelector<HTMLScriptElement>(`script[src="${POKI_SCRIPT_URL}"]`);
+    if (existing) {
+      existing.addEventListener('load', () => resolve(Boolean(window.PokiSDK)), { once: true });
+      existing.addEventListener('error', () => resolve(false), { once: true });
+      window.setTimeout(() => resolve(Boolean(window.PokiSDK)), 2500);
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = POKI_SCRIPT_URL;
+    script.async = true;
+    script.onload = () => resolve(Boolean(window.PokiSDK));
+    script.onerror = () => resolve(false);
+    document.head.appendChild(script);
+  });
+}
 
 class PokiSdkService {
   private initialized = false;
@@ -60,7 +112,14 @@ class PokiSdkService {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
-      if (typeof window === 'undefined' || !window.PokiSDK) {
+      if (typeof window === 'undefined' || !isPokiEnvironment()) {
+        this.initialized = true;
+        this.sdkAvailable = false;
+        return false;
+      }
+
+      const loaded = await loadPokiSdkScript();
+      if (!loaded || !window.PokiSDK) {
         this.initialized = true;
         this.sdkAvailable = false;
         return false;

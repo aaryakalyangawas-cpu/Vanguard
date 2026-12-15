@@ -197,6 +197,8 @@ export interface MultiplayerRoomSummary {
   scoreLimit: 25 | 50 | 75;
   botFill: boolean;
   humanCount: number;
+  blueCount?: number;
+  redCount?: number;
   maxHumans: number;
   blueScore: number;
   redScore: number;
@@ -347,6 +349,8 @@ export interface HudSnapshot {
   roomId: string;
   mpConnected: boolean;
   mpHumanCount: number;
+  mpPingMs: number | null;
+  mpStatus: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'unavailable';
   blueScore: number;
   redScore: number;
   scoreLimit: number;

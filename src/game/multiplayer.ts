@@ -1,5 +1,74 @@
 import { MapId, MatchMode, MultiplayerRoomSummary, TeamId, WeaponId } from './types';
 
+const MP_SERVER_STORAGE_KEY = 'vanguard_mp_server_url_v1';
+
+export type MultiplayerStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'unavailable';
+
+export function normalizeServerBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^wss?:\/\//i.test(trimmed)) {
+    return trimmed.replace(/^ws/i, 'http');
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return `https://${trimmed}`;
+}
+
+export function getMultiplayerServerOverride(): string {
+  try {
+    if (typeof window !== 'undefined') {
+      const qs = new URLSearchParams(window.location.search).get('server');
+      if (qs !== null) {
+        const norm = normalizeServerBaseUrl(qs);
+        if (norm) {
+          localStorage.setItem(MP_SERVER_STORAGE_KEY, norm);
+          return norm;
+        }
+      }
+      const saved = localStorage.getItem(MP_SERVER_STORAGE_KEY);
+      if (saved) return normalizeServerBaseUrl(saved);
+    }
+  } catch {
+    // Ignore storage/URL errors
+  }
+  const envUrl =
+    typeof import.meta !== 'undefined' && import.meta.env
+      ? String(import.meta.env.VITE_MULTIPLAYER_URL || '')
+      : '';
+  return normalizeServerBaseUrl(envUrl);
+}
+
+export function setMultiplayerServerOverride(raw: string): string {
+  const norm = normalizeServerBaseUrl(raw);
+  try {
+    if (typeof window !== 'undefined') {
+      if (norm) localStorage.setItem(MP_SERVER_STORAGE_KEY, norm);
+      else localStorage.removeItem(MP_SERVER_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return norm;
+}
+
+export function getApiBaseUrl(): string {
+  const override = getMultiplayerServerOverride();
+  if (override) return override;
+  return '';
+}
+
+export function getWsUrl(): string {
+  const override = getMultiplayerServerOverride();
+  if (override) {
+    const wsOrigin = override.replace(/^http/i, 'ws');
+    return `${wsOrigin}/ws`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws`;
+}
+
 export interface RemoteHumanState {
   id: string;
   username: string;
@@ -55,12 +124,17 @@ export interface RoomSnapshotMsg {
 
 export interface JoinedRoomInfo {
   playerId: string;
+  team?: TeamId;
   roomId: string;
   mapId: MapId;
   matchMode: MatchMode;
   teamSize: 4 | 5 | 6 | 10;
   scoreLimit: 25 | 50 | 75;
   botFill: boolean;
+  destroyedWalls?: string[];
+  destroyedBarrels?: string[];
+  destroyedMounts?: string[];
+  trenches?: Array<{ x: number; y: number; z: number; yaw: number }>;
 }
 
 export interface RemoteFireMsg {
@@ -165,18 +239,22 @@ export interface MultiplayerCallbacks {
   onRemoteMountRepair?: (msg: RemoteMountRepairMsg) => void;
   onRemoteBeltPickup?: (msg: RemoteBeltPickupMsg) => void;
   onRemoteTrenchDig?: (msg: RemoteTrenchDigMsg) => void;
-  onConnectionChange?: (connected: boolean) => void;
+  onConnectionChange?: (connected: boolean, status: MultiplayerStatus, pingMs: number | null) => void;
 }
 
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
   public playerId: string | null = null;
   public connected = false;
+  public status: MultiplayerStatus = 'idle';
+  public pingMs: number | null = null;
   private callbacks: MultiplayerCallbacks = {};
   private pendingJoin: Record<string, unknown> | null = null;
   private manualDisconnect = false;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
+  private lastPingSentAt = 0;
+  private consecutiveFailures = 0;
 
   public setCallbacks(cb: MultiplayerCallbacks) {
     this.callbacks = cb;
@@ -193,6 +271,12 @@ export class MultiplayerClient {
     }
   }
 
+  private emitStatus(connected: boolean, status: MultiplayerStatus) {
+    this.connected = connected;
+    this.status = status;
+    this.callbacks.onConnectionChange?.(connected, status, this.pingMs);
+  }
+
   public connectAndJoin(params: {
     roomId: string;
     username: string;
@@ -206,6 +290,7 @@ export class MultiplayerClient {
     resetIfEnded?: boolean;
   }) {
     this.manualDisconnect = false;
+    this.consecutiveFailures = 0;
     this.pendingJoin = { type: 'join', ...params };
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -220,32 +305,51 @@ export class MultiplayerClient {
     this.openSocket();
   }
 
+  private sendPing(ws: WebSocket) {
+    if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+      this.lastPingSentAt = performance.now();
+      ws.send(JSON.stringify({ type: 'ping' }));
+    }
+  }
+
   private openSocket() {
     this.clearTimers();
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
+    this.emitStatus(false, this.consecutiveFailures > 0 ? 'reconnecting' : 'connecting');
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(getWsUrl());
+    } catch {
+      this.consecutiveFailures += 1;
+      this.emitStatus(false, 'unavailable');
+      return;
+    }
     this.ws = ws;
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
-      this.connected = true;
-      this.callbacks.onConnectionChange?.(true);
+      this.consecutiveFailures = 0;
+      this.emitStatus(true, 'connected');
       if (this.pendingJoin) {
         ws.send(JSON.stringify(this.pendingJoin));
       }
+      this.sendPing(ws);
       this.pingTimer = window.setInterval(() => {
-        if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 15000);
+        this.sendPing(ws);
+      }, 8000);
     };
 
     ws.onmessage = (ev) => {
       if (this.ws !== ws) return;
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.type === 'pong') return;
+        if (msg.type === 'pong') {
+          if (this.lastPingSentAt > 0) {
+            this.pingMs = Math.max(1, Math.round(performance.now() - this.lastPingSentAt));
+            this.callbacks.onConnectionChange?.(true, 'connected', this.pingMs);
+          }
+          return;
+        }
         if (msg.type === 'welcome') {
           this.playerId = msg.playerId;
         } else if (msg.type === 'joined') {
@@ -283,21 +387,30 @@ export class MultiplayerClient {
       if (this.ws !== ws) return;
       this.clearTimers();
       this.ws = null;
-      this.connected = false;
-      this.callbacks.onConnectionChange?.(false);
+      this.pingMs = null;
+      this.consecutiveFailures += 1;
+
       if (!this.manualDisconnect && this.pendingJoin) {
+        const nextStatus: MultiplayerStatus =
+          this.consecutiveFailures >= 3 ? 'unavailable' : 'reconnecting';
+        this.emitStatus(false, nextStatus);
+        const delayMs = Math.min(8000, 1200 * Math.pow(1.6, Math.min(4, this.consecutiveFailures - 1)));
         this.reconnectTimer = window.setTimeout(() => {
           if (!this.manualDisconnect && this.pendingJoin) {
             this.openSocket();
           }
-        }, 1500);
+        }, delayMs);
+      } else {
+        this.emitStatus(false, 'idle');
       }
     };
 
     ws.onerror = () => {
       if (this.ws !== ws) return;
-      this.connected = false;
-      this.callbacks.onConnectionChange?.(false);
+      this.pingMs = null;
+      const nextStatus: MultiplayerStatus =
+        this.consecutiveFailures >= 2 ? 'unavailable' : 'reconnecting';
+      this.emitStatus(false, nextStatus);
     };
   }
 
@@ -416,6 +529,8 @@ export class MultiplayerClient {
   public disconnect() {
     this.manualDisconnect = true;
     this.pendingJoin = null;
+    this.pingMs = null;
+    this.consecutiveFailures = 0;
     this.clearTimers();
     if (this.ws) {
       const oldWs = this.ws;
@@ -426,18 +541,42 @@ export class MultiplayerClient {
         // Ignore
       }
     }
-    this.connected = false;
-    this.callbacks.onConnectionChange?.(false);
+    this.emitStatus(false, 'idle');
+  }
+}
+
+export interface BackendProbeResult {
+  online: boolean;
+  statefulWs: boolean;
+  latencyMs: number | null;
+  rooms: MultiplayerRoomSummary[];
+  endpoint: string;
+}
+
+export async function probeMultiplayerBackend(): Promise<BackendProbeResult> {
+  const base = getApiBaseUrl();
+  const endpoint = base || window.location.origin;
+  const started = performance.now();
+  try {
+    const [healthRes, roomsRes] = await Promise.all([
+      fetch(`${base}/api/health`, { cache: 'no-store' }),
+      fetch(`${base}/api/rooms`, { cache: 'no-store' }),
+    ]);
+    const latencyMs = Math.max(1, Math.round(performance.now() - started));
+    if (!healthRes.ok || !roomsRes.ok) {
+      return { online: false, statefulWs: false, latencyMs: null, rooms: [], endpoint };
+    }
+    const healthJson = await healthRes.json().catch(() => null);
+    const roomsJson = await roomsRes.json().catch(() => null);
+    const statefulWs = Boolean(healthJson && healthJson.ok && healthJson.mode === 'stateful-ws');
+    const rooms = Array.isArray(roomsJson?.rooms) ? roomsJson.rooms : [];
+    return { online: Boolean(healthJson?.ok), statefulWs, latencyMs, rooms, endpoint };
+  } catch {
+    return { online: false, statefulWs: false, latencyMs: null, rooms: [], endpoint };
   }
 }
 
 export async function fetchActiveRooms(): Promise<MultiplayerRoomSummary[]> {
-  try {
-    const res = await fetch('/api/rooms');
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data.rooms) ? data.rooms : [];
-  } catch {
-    return [];
-  }
+  const probe = await probeMultiplayerBackend();
+  return probe.rooms;
 }

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Mail, ShieldCheck, User, X } from 'lucide-react';
+import { getApiBaseUrl } from '../game/multiplayer';
 import { PlayerAccount } from '../game/types';
 
 interface AccountModalProps {
@@ -33,7 +34,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     setError(null);
     setSubmitting(true);
     try {
-      const res = await fetch('/api/auth/account', {
+      const res = await fetch(`${getApiBaseUrl()}/api/auth/account`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

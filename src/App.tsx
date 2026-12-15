@@ -12,6 +12,7 @@ import { MobileControls } from './components/MobileControls';
 import { TacticalHud } from './components/TacticalHud';
 import { FpsEngine } from './game/FpsEngine';
 import { MAPS } from './game/arena';
+import { getApiBaseUrl, getMultiplayerServerOverride } from './game/multiplayer';
 import {
   HudSnapshot,
   LobbyAdPerks,
@@ -92,6 +93,7 @@ function loadInitialConfig(): MatchConfig {
     if (merged.touchControls !== 'auto' && merged.touchControls !== 'on' && merged.touchControls !== 'off') {
       merged.touchControls = 'auto';
     }
+    getMultiplayerServerOverride();
     const urlRoom = pokiService.getRoomParam();
     if (urlRoom && urlRoom.trim()) {
       merged.mode = 'multiplayer';
@@ -292,7 +294,7 @@ export default function App() {
       statsSubmittedForMatchRef.current = true;
       const selfEntry = hud.scoreboard.find((e) => e.isPlayer);
       if (!selfEntry) return;
-      void fetch('/api/auth/stats', {
+      void fetch(`${getApiBaseUrl()}/api/auth/stats`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -470,7 +472,7 @@ export default function App() {
       const selfEntry = hud.scoreboard.find((e) => e.isPlayer);
       const bonusKills = selfEntry?.kills ?? 0;
       if (account && !account.isGuest && account.email && bonusKills > 0) {
-        void fetch('/api/auth/stats', {
+        void fetch(`${getApiBaseUrl()}/api/auth/stats`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
