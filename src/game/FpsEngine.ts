@@ -1,5 +1,10 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import {
   AmmoBeltNode,
   ArenaData,
@@ -117,6 +122,81 @@ const _dir = new THREE.Vector3();
 const _bulletLookTmp = new THREE.Vector3();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 
+const TacticalLensShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uTexel: { value: new THREE.Vector2(1 / 1280, 1 / 720) },
+    uVignette: { value: 0.22 },
+    uTrauma: { value: 0.0 },
+    uSuppression: { value: 0.0 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform vec2 uTexel;
+    uniform float uVignette;
+    uniform float uTrauma;
+    uniform float uSuppression;
+    varying vec2 vUv;
+
+    void main() {
+      vec2 center = vUv - 0.5;
+      float dist = length(center);
+      float shift = (uTrauma * 0.0085 + uSuppression * 0.0035) * smoothstep(0.12, 0.72, dist);
+      vec2 dir = dist > 0.0001 ? center / dist : vec2(0.0);
+
+      float r = texture2D(tDiffuse, vUv + dir * shift).r;
+      vec3 centerSample = texture2D(tDiffuse, vUv).rgb;
+      float b = texture2D(tDiffuse, vUv - dir * shift).b;
+      vec3 col = vec3(r, centerSample.g, b);
+
+      // Subtle crisp micro-contrast unsharp mask for sharp surface/foliage detail
+      vec3 blurAvg = (
+        texture2D(tDiffuse, vUv + vec2(uTexel.x, 0.0)).rgb +
+        texture2D(tDiffuse, vUv - vec2(uTexel.x, 0.0)).rgb +
+        texture2D(tDiffuse, vUv + vec2(0.0, uTexel.y)).rgb +
+        texture2D(tDiffuse, vUv - vec2(0.0, uTexel.y)).rgb
+      ) * 0.25;
+      col = max(vec3(0.0), col + (col - blurAvg) * 0.22);
+
+      // Gentle filmic shadow-to-highlight micro-contrast
+      col = mix(col, smoothstep(0.0, 1.0, col), 0.14);
+
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      float desat = clamp(uTrauma * 0.36 + uSuppression * 0.22, 0.0, 0.45);
+      col = mix(col, vec3(luma), desat * smoothstep(0.15, 0.75, dist));
+
+      float vig = smoothstep(0.32, 0.92, dist) * (uVignette + uTrauma * 0.34 + uSuppression * 0.18);
+      col *= (1.0 - clamp(vig, 0.0, 0.65));
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+};
+
+type CaliberClass = 'light' | 'medium' | 'heavy' | 'ap';
+
+function getWeaponCaliberClass(weaponId: WeaponId): CaliberClass {
+  const spec = WEAPONS[weaponId];
+  if (!spec) return 'medium';
+  if (spec.category === 'smg' || spec.category === 'pistol' || spec.category === 'shotgun') {
+    return 'light';
+  }
+  if (spec.category === 'sniper') {
+    return spec.damage >= 130 ? 'ap' : 'heavy';
+  }
+  if (spec.category === 'dmr') {
+    return 'heavy';
+  }
+  return 'medium';
+}
+
 interface BallisticBullet {
   pos: THREE.Vector3;
   visualPos: THREE.Vector3;
@@ -132,6 +212,7 @@ interface BallisticBullet {
   mesh: THREE.Group;
   whizzed: boolean;
   splashRadius?: number;
+  caliberClass: CaliberClass;
 }
 
 interface RocketProjectile {
@@ -209,6 +290,7 @@ interface SmokePuff {
 interface ExplosionWave {
   fireball: THREE.Mesh;
   ring: THREE.Mesh;
+  glowSprite: THREE.Sprite;
   life: number;
   maxLife: number;
   radius: number;
@@ -226,6 +308,7 @@ interface ShellCasingEffect {
   vel: THREE.Vector3;
   rotVel: THREE.Vector3;
   life: number;
+  bounced: boolean;
 }
 
 interface DebrisChunkEffect {
@@ -280,6 +363,10 @@ interface CombatantActor {
   walkCycle: number;
   vehicleId?: string | null;
   vehicleSeat?: number | null;
+  targetVehicleId?: string | null;
+  vehStuckTimer?: number;
+  vehReverseTimer?: number;
+  vehReverseSteer?: number;
   isZombie?: boolean;
   zombieVariant?: ZombieVariant;
   groanTimer?: number;
@@ -290,6 +377,9 @@ export class FpsEngine {
   private onHudUpdate: (snapshot: HudSnapshot) => void;
 
   private renderer: THREE.WebGLRenderer;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private lensPass: ShaderPass | null = null;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private isSoftwareGl: boolean;
@@ -299,6 +389,11 @@ export class FpsEngine {
   private muzzleLight: THREE.PointLight;
   private explosionLight: THREE.PointLight;
   private explosionLightTimer = 0;
+  private ambientDustPoints: THREE.Points | null = null;
+  private ambientDustGeo: THREE.BufferGeometry | null = null;
+  private ambientDustMat: THREE.PointsMaterial | null = null;
+  private ambientDustPos: Float32Array | null = null;
+  private ambientDustVel: Float32Array | null = null;
 
   // Lazy Viewmodel Cache for all 50 weapons
   private weaponPivot: THREE.Group;
@@ -387,6 +482,10 @@ export class FpsEngine {
   private weaponKickRotX = 0;
   private boltKick = 0;
   private walkBobPhase = 0;
+  private breathPhase = 0;
+  private lookSwayX = 0;
+  private lookSwayY = 0;
+  private strafeRoll = 0;
   private footstepTimer = 0;
   private pumpAnimTimer = 0;
   private cameraShake = 0;
@@ -460,6 +559,8 @@ export class FpsEngine {
   private multiKillExpiresAt = 0;
   private lastKillBonusLabel: string | null = null;
   private damageFlash = 0;
+  private explosionTrauma = 0;
+  private suppressionPulse = 0;
   private matchElapsed = 0;
   private pointerLocked = false;
   private isTouchDevice = false;
@@ -609,7 +710,7 @@ export class FpsEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
+    this.renderer.toneMappingExposure = 1.12;
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, this.isTouchDevice ? 1.5 : 2)
     );
@@ -643,19 +744,19 @@ export class FpsEngine {
       this.sunLight.shadow.mapSize.width = 2048;
       this.sunLight.shadow.mapSize.height = 2048;
       this.sunLight.shadow.camera.near = 5;
-      this.sunLight.shadow.camera.far = 480;
-      this.sunLight.shadow.camera.left = -135;
-      this.sunLight.shadow.camera.right = 135;
-      this.sunLight.shadow.camera.top = 135;
-      this.sunLight.shadow.camera.bottom = -135;
-      this.sunLight.shadow.bias = -0.0005;
-      this.sunLight.shadow.normalBias = 0.02;
-      this.sunLight.shadow.radius = 2.4;
+      this.sunLight.shadow.camera.far = 420;
+      this.sunLight.shadow.camera.left = -92;
+      this.sunLight.shadow.camera.right = 92;
+      this.sunLight.shadow.camera.top = 92;
+      this.sunLight.shadow.camera.bottom = -92;
+      this.sunLight.shadow.bias = -0.00028;
+      this.sunLight.shadow.normalBias = 0.015;
+      this.sunLight.shadow.radius = 1.8;
     }
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
 
-    const rimLight = new THREE.DirectionalLight(0x60a5fa, 0.65);
+    const rimLight = new THREE.DirectionalLight(0x60a5fa, 0.72);
     rimLight.position.set(-60, 38, -54);
     this.scene.add(rimLight);
 
@@ -729,12 +830,40 @@ export class FpsEngine {
 
     this.weaponPivot.visible = false;
 
+    this.createAmbientDustSystem();
+
     this.loadArena(this.config.mapId || 'yard');
     this.weaponStates = this.createFreshWeaponStates();
     this.setupMatchActors();
     this.setupMultiplayerHandlers();
 
     if (!this.isSoftwareGl) {
+      const initW = Math.max(1, container.clientWidth || window.innerWidth);
+      const initH = Math.max(1, container.clientHeight || window.innerHeight);
+      const rt = new THREE.WebGLRenderTarget(initW, initH, {
+        type: THREE.HalfFloatType,
+        samples: 4,
+      });
+      this.composer = new EffectComposer(this.renderer, rt);
+      this.composer.setPixelRatio(this.renderer.getPixelRatio());
+      this.composer.setSize(initW, initH);
+
+      const renderPass = new RenderPass(this.scene, this.camera);
+      this.bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(initW, initH),
+        0.26,
+        0.28,
+        0.94
+      );
+      this.lensPass = new ShaderPass(TacticalLensShader);
+      this.lensPass.uniforms.uTexel.value.set(1 / initW, 1 / initH);
+      const outputPass = new OutputPass();
+
+      this.composer.addPass(renderPass);
+      this.composer.addPass(this.bloomPass);
+      this.composer.addPass(this.lensPass);
+      this.composer.addPass(outputPass);
+
       this.renderer.compile(this.scene, this.camera);
     }
 
@@ -1095,7 +1224,9 @@ export class FpsEngine {
         sender.id,
         sender.team,
         spec.shortName,
-        spec.tracerColor
+        spec.tracerColor,
+        undefined,
+        getWeaponCaliberClass(msg.weaponId)
       );
     }
   }
@@ -1267,6 +1398,58 @@ export class FpsEngine {
     this.applySceneAtmosphere(this.phase === 'playing' && this.isZombieMode());
   }
 
+  private createAmbientDustSystem() {
+    const count = this.isSoftwareGl ? 60 : 180;
+    const pos = new Float32Array(count * 3);
+    const vel = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3] = (Math.random() - 0.5) * 68;
+      pos[i * 3 + 1] = 0.5 + Math.random() * 18;
+      pos[i * 3 + 2] = (Math.random() - 0.5) * 68;
+      vel[i * 3] = (Math.random() - 0.5) * 0.9;
+      vel[i * 3 + 1] = 0.15 + Math.random() * 0.4;
+      vel[i * 3 + 2] = (Math.random() - 0.5) * 0.9;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const mat = new THREE.PointsMaterial({
+      color: 0xfde68a,
+      size: 0.13,
+      transparent: true,
+      opacity: 0.36,
+      depthWrite: false,
+      sizeAttenuation: true,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    this.scene.add(pts);
+    this.ambientDustPos = pos;
+    this.ambientDustVel = vel;
+    this.ambientDustGeo = geo;
+    this.ambientDustMat = mat;
+    this.ambientDustPoints = pts;
+  }
+
+  private updateAmbientDust(dt: number) {
+    if (!this.ambientDustPos || !this.ambientDustVel || !this.ambientDustGeo) return;
+    const cx = this.camera.position.x;
+    const cz = this.camera.position.z;
+    const count = this.ambientDustPos.length / 3;
+    const halfSpan = 34;
+    for (let i = 0; i < count; i++) {
+      const idx = i * 3;
+      this.ambientDustPos[idx] += this.ambientDustVel[idx] * dt;
+      this.ambientDustPos[idx + 1] += this.ambientDustVel[idx + 1] * dt;
+      this.ambientDustPos[idx + 2] += this.ambientDustVel[idx + 2] * dt;
+      if (this.ambientDustPos[idx] - cx > halfSpan) this.ambientDustPos[idx] -= halfSpan * 2;
+      else if (this.ambientDustPos[idx] - cx < -halfSpan) this.ambientDustPos[idx] += halfSpan * 2;
+      if (this.ambientDustPos[idx + 2] - cz > halfSpan) this.ambientDustPos[idx + 2] -= halfSpan * 2;
+      else if (this.ambientDustPos[idx + 2] - cz < -halfSpan) this.ambientDustPos[idx + 2] += halfSpan * 2;
+      if (this.ambientDustPos[idx + 1] > 20) this.ambientDustPos[idx + 1] = 0.4;
+    }
+    (this.ambientDustGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
+
   private applySceneAtmosphere(zombieOutbreak: boolean) {
     const atm = this.baseAtmosphere || this.arena?.atmosphere;
     if (!atm) return;
@@ -1283,6 +1466,14 @@ export class FpsEngine {
       this.hemiLight.color.setHex(0x4d748f);
       this.hemiLight.groundColor.setHex(0x181f24);
       this.hemiLight.intensity = 0.78;
+      if (this.arena?.skyUniforms) {
+        this.arena.skyUniforms.uNightBlend.value = 0.85;
+      }
+      if (this.ambientDustMat) {
+        this.ambientDustMat.color.setHex(0xf97316);
+        this.ambientDustMat.opacity = 0.52;
+        this.ambientDustMat.size = 0.16;
+      }
     } else {
       (this.scene.background as THREE.Color).setHex(atm.bgColor);
       this.scene.fog = new THREE.FogExp2(atm.fogColor, atm.fogDensity);
@@ -1294,6 +1485,16 @@ export class FpsEngine {
       this.hemiLight.color.setHex(atm.hemiSky);
       this.hemiLight.groundColor.setHex(atm.hemiGround);
       this.hemiLight.intensity = atm.hemiIntensity;
+      if (this.arena?.skyUniforms) {
+        this.arena.skyUniforms.uNightBlend.value = 0.0;
+      }
+      if (this.ambientDustMat) {
+        const isDesert = this.arena?.mapId === 'outpost';
+        const isCryo = this.arena?.mapId === 'bunker';
+        this.ambientDustMat.color.setHex(isCryo ? 0xbae6fd : isDesert ? 0xfde68a : 0xe2e8f0);
+        this.ambientDustMat.opacity = isDesert ? 0.42 : 0.3;
+        this.ambientDustMat.size = isDesert ? 0.15 : 0.12;
+      }
     }
   }
 
@@ -2434,11 +2635,21 @@ export class FpsEngine {
 
   private handleResize = () => {
     if (this.disposed) return;
-    const w = this.container.clientWidth || window.innerWidth;
-    const h = this.container.clientHeight || window.innerHeight;
+    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
+    if (this.composer) {
+      this.composer.setPixelRatio(this.renderer.getPixelRatio());
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.resolution.set(w, h);
+    }
+    if (this.lensPass) {
+      this.lensPass.uniforms.uTexel.value.set(1 / w, 1 / h);
+    }
   };
 
   private handleKeyDown = (e: KeyboardEvent) => {
@@ -2603,6 +2814,8 @@ export class FpsEngine {
       -1.46,
       1.46
     );
+    this.lookSwayX = THREE.MathUtils.clamp(this.lookSwayX - dx * 0.00028, -0.045, 0.045);
+    this.lookSwayY = THREE.MathUtils.clamp(this.lookSwayY + dy * 0.00024, -0.038, 0.038);
   }
 
   private handleMouseMove = (e: MouseEvent) => {
@@ -2943,7 +3156,7 @@ export class FpsEngine {
       (Math.random() - 0.5) * 18
     );
     this.scene.add(mesh);
-    this.shells.push({ mesh, vel, rotVel, life: 0.75 });
+    this.shells.push({ mesh, vel, rotVel, life: 1.05, bounced: false });
   }
 
   private getVehicleFirstFreeSeat(v: VehicleNode): number {
@@ -3463,7 +3676,9 @@ export class FpsEngine {
         this.player.id,
         this.player.team,
         'Coax .50',
-        0xfef08a
+        0xfef08a,
+        undefined,
+        'heavy'
       );
       if (this.config.mode === 'multiplayer') {
         this.mpClient.sendFire({
@@ -3518,7 +3733,8 @@ export class FpsEngine {
           this.player.team,
           '30mm M230 HE',
           0xffb703,
-          2.35
+          2.35,
+          'ap'
         );
         if (this.config.mode === 'multiplayer') {
           this.mpClient.sendFire({
@@ -3670,7 +3886,8 @@ export class FpsEngine {
         this.player.team,
         '20mm Bushmaster',
         0xff922b,
-        2.4
+        2.4,
+        'ap'
       );
       if (this.config.mode === 'multiplayer') {
         this.mpClient.sendFire({
@@ -3716,7 +3933,9 @@ export class FpsEngine {
         this.player.id,
         this.player.team,
         v.type === 'buggy' ? 'Buggy .50' : '4×4 .50',
-        0xfef08a
+        0xfef08a,
+        undefined,
+        'heavy'
       );
       if (this.config.mode === 'multiplayer') {
         this.mpClient.sendFire({
@@ -3897,7 +4116,8 @@ export class FpsEngine {
         this.player.team,
         '20mm Vulcan',
         0xff922b,
-        2.3
+        2.3,
+        'ap'
       );
       mg.currentPitch = THREE.MathUtils.clamp(mg.currentPitch + 0.014, -0.45, 0.78);
     } else if (mg.kind === 'mg30') {
@@ -3941,7 +4161,9 @@ export class FpsEngine {
         this.player.id,
         this.player.team,
         'M1919 .30 Cal',
-        0xfde047
+        0xfde047,
+        undefined,
+        'medium'
       );
       mg.currentPitch = THREE.MathUtils.clamp(mg.currentPitch + 0.0065, -0.45, 0.78);
     } else {
@@ -3985,7 +4207,9 @@ export class FpsEngine {
         this.player.id,
         this.player.team,
         'M2HB .50',
-        0xfef08a
+        0xfef08a,
+        undefined,
+        'heavy'
       );
       mg.currentPitch = THREE.MathUtils.clamp(mg.currentPitch + 0.011, -0.45, 0.78);
     }
@@ -4244,6 +4468,17 @@ export class FpsEngine {
           });
         }
       }
+
+      if (this.smokePuffs.length < 44 && !this.isAds) {
+        this.spawnSmokePuff(
+          muzzleWorld.clone(),
+          new THREE.Vector3((Math.random() - 0.5) * 0.25, 0.55 + Math.random() * 0.25, (Math.random() - 0.5) * 0.25),
+          spec.suppressed ? 0.26 : 0.42,
+          0.05,
+          spec.suppressed ? 0.14 : 0.24,
+          0xcbd5e1
+        );
+      }
     }
 
     const adsRecoilMult = this.isAds ? (this.isSteadyAim ? 0.45 : 0.62) : 1.0;
@@ -4288,7 +4523,8 @@ export class FpsEngine {
     team: TeamId,
     weaponShort: string,
     tracerColor: number,
-    splashRadius?: number
+    splashRadius?: number,
+    caliberClass: CaliberClass = 'medium'
   ) {
     if (this.bullets.length > 96) {
       const oldest = this.bullets.shift();
@@ -4335,6 +4571,7 @@ export class FpsEngine {
       mesh: group,
       whizzed: false,
       splashRadius,
+      caliberClass,
     });
   }
 
@@ -4503,22 +4740,42 @@ export class FpsEngine {
     if (distToPlayer < 34) {
       this.cameraShake = Math.min(1.0, this.cameraShake + (1 - distToPlayer / 34) * 0.65);
     }
+    if (distToPlayer < 22) {
+      const trauma = THREE.MathUtils.clamp((1 - distToPlayer / 22) * (radius / 6.5), 0.12, 1.0);
+      this.explosionTrauma = Math.min(1.0, this.explosionTrauma + trauma * 0.85);
+      if (distToPlayer < 15) {
+        soundEngine.triggerExplosionConcussion(trauma);
+      }
+    }
 
     this.explosionLight.position.copy(center).add(new THREE.Vector3(0, 0.85, 0));
-    this.explosionLight.intensity = 10.5;
-    this.explosionLightTimer = 0.35;
+    this.explosionLight.intensity = 14.0;
+    this.explosionLightTimer = 0.38;
 
     const fireMat = new THREE.MeshBasicMaterial({
-      color: 0xff7b1c,
+      color: 0xfff3d6,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.95,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const fireball = new THREE.Mesh(this.fireballGeo, fireMat);
     fireball.position.copy(center);
-    fireball.scale.setScalar(0.35);
+    fireball.scale.setScalar(0.38);
     this.scene.add(fireball);
+
+    const glowMat = new THREE.SpriteMaterial({
+      map: this.blastGlowTex,
+      color: 0xffb347,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const glowSprite = new THREE.Sprite(glowMat);
+    glowSprite.position.copy(center).add(new THREE.Vector3(0, 0.6, 0));
+    glowSprite.scale.setScalar(radius * 1.45);
+    this.scene.add(glowSprite);
 
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0xfde047,
@@ -4533,21 +4790,22 @@ export class FpsEngine {
     ring.rotation.x = -Math.PI / 2;
     this.scene.add(ring);
 
-    this.explosions.push({ fireball, ring, life: 0.45, maxLife: 0.45, radius });
+    this.explosions.push({ fireball, ring, glowSprite, life: 0.52, maxLife: 0.52, radius });
     this.spawnExplosionCrater(center, radius);
 
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 8; i++) {
       this.spawnSmokePuff(
         center.clone().add(
-          new THREE.Vector3((Math.random() - 0.5) * 1.2, 0.3 + Math.random() * 0.7, (Math.random() - 0.5) * 1.2)
+          new THREE.Vector3((Math.random() - 0.5) * 1.4, 0.3 + Math.random() * 0.8, (Math.random() - 0.5) * 1.4)
         ),
-        new THREE.Vector3((Math.random() - 0.5) * 2.4, 2.4 + Math.random() * 2.6, (Math.random() - 0.5) * 2.4),
-        1.15 + Math.random() * 0.45,
+        new THREE.Vector3((Math.random() - 0.5) * 2.6, 2.8 + Math.random() * 3.0, (Math.random() - 0.5) * 2.6),
+        1.35 + Math.random() * 0.55,
         0.55,
-        2.5
+        2.85,
+        i < 4 ? 0x373a40 : 0x525866
       );
     }
-    this.spawnSparks(center, 0xff9f2e, 14);
+    this.spawnSparks(center, 0xffaa33, 18);
 
     const blastEye = center.clone().add(new THREE.Vector3(0, 0.35, 0));
     let bestHit: 'none' | 'body' | 'kill' = 'none';
@@ -5203,6 +5461,11 @@ export class FpsEngine {
     actor.alive = true;
     actor.spawnShieldTimer = 1.4;
     actor.lastDamagedBy = {};
+    actor.vehicleId = null;
+    actor.vehicleSeat = null;
+    actor.targetVehicleId = null;
+    actor.vehStuckTimer = 0;
+    actor.vehReverseTimer = 0;
     actor.yaw = isFfa
       ? Math.atan2(actor.position.x, actor.position.z)
       : actor.team === 'blue'
@@ -5249,11 +5512,12 @@ export class FpsEngine {
     vel: THREE.Vector3,
     life: number,
     startScale: number,
-    endScale: number
+    endScale: number,
+    colorHex = 0x9ca3af
   ) {
     if (this.smokePuffs.length > 56) return;
     const mat = new THREE.MeshStandardMaterial({
-      color: 0x9ca3af,
+      color: colorHex,
       roughness: 0.96,
       metalness: 0,
       transparent: true,
@@ -5478,8 +5742,10 @@ export class FpsEngine {
     for (const ex of this.explosions) {
       this.scene.remove(ex.fireball);
       this.scene.remove(ex.ring);
+      this.scene.remove(ex.glowSprite);
       (ex.fireball.material as THREE.Material).dispose();
       (ex.ring.material as THREE.Material).dispose();
+      (ex.glowSprite.material as THREE.Material).dispose();
     }
     this.explosions = [];
 
@@ -6577,11 +6843,26 @@ export class FpsEngine {
       this.footstepTimer -= dt;
       if (this.footstepTimer <= 0) {
         this.footstepTimer = wantsSprint ? 0.31 : 0.44;
-        soundEngine.playMechanicalClick(115 + Math.random() * 25, 0.03);
+        const stepSurface: 'concrete' | 'metal' | 'dirt' =
+          floorY > 0.28 || this.arena.mapId === 'bunker'
+            ? 'metal'
+            : this.arena.mapId === 'outpost' || this.arena.mapId === 'island'
+            ? 'dirt'
+            : 'concrete';
+        soundEngine.playFootstep(stepSurface, wantsSprint);
       }
     } else {
       this.walkBobPhase = 0;
     }
+
+    this.breathPhase += dt * (this.stamina < 30 ? 3.2 : 1.75);
+    const breathAmp = this.isSteadyAim ? 0.0005 : this.isAds ? 0.0018 : 0.0042;
+    const breathX = Math.sin(this.breathPhase) * breathAmp;
+    const breathY = Math.sin(this.breathPhase * 2) * breathAmp * 0.7;
+
+    this.lookSwayX = THREE.MathUtils.damp(this.lookSwayX, 0, 12, dt);
+    this.lookSwayY = THREE.MathUtils.damp(this.lookSwayY, 0, 12, dt);
+    this.strafeRoll = THREE.MathUtils.damp(this.strafeRoll, -strafe * (this.isAds ? 0.008 : 0.022), 10, dt);
 
     const bobMult = this.isSteadyAim ? 0 : this.isAds ? 0.25 : 1;
     const bobY =
@@ -6595,9 +6876,9 @@ export class FpsEngine {
 
     this.camera.position.set(p.position.x, p.position.y + 1.66 + bobY - this.landingDip, p.position.z);
     this.camera.rotation.set(
-      THREE.MathUtils.clamp(p.pitch + this.recoilOffsetPitch + shakeY, -1.48, 1.48),
-      p.yaw + this.recoilOffsetYaw + shakeX,
-      0,
+      THREE.MathUtils.clamp(p.pitch + this.recoilOffsetPitch + shakeY + breathY * 0.4, -1.48, 1.48),
+      p.yaw + this.recoilOffsetYaw + shakeX + breathX * 0.4,
+      this.strafeRoll * 0.45 + (shakeX - shakeY) * 0.35,
       'YXZ'
     );
 
@@ -6619,12 +6900,16 @@ export class FpsEngine {
     this.boltKick = THREE.MathUtils.damp(this.boltKick, 0, 22, dt);
 
     const isSprintingPose = wantsSprint && horizSpeed > 4.5 && !this.isReloading && !this.isAds;
-    const vmTargetX = this.isAds ? 0 : (isSprintingPose ? 0.16 : 0.22) + bobX;
-    const vmTargetY = this.isAds
-      ? spec.category === 'pistol'
-        ? -0.092
-        : -0.104
-      : (isSprintingPose ? -0.215 : -0.18) - Math.abs(bobY) * 0.45 - this.landingDip * 0.25;
+    const swayMult = this.isAds ? 0.25 : 1.0;
+    const vmTargetX = (this.isAds ? 0 : (isSprintingPose ? 0.16 : 0.22) + bobX) + this.lookSwayX * swayMult + breathX;
+    const vmTargetY =
+      (this.isAds
+        ? spec.category === 'pistol'
+          ? -0.092
+          : -0.104
+        : (isSprintingPose ? -0.215 : -0.18) - Math.abs(bobY) * 0.45 - this.landingDip * 0.25) +
+      this.lookSwayY * swayMult +
+      breathY;
     const vmTargetZ = (this.isAds ? -0.3 : isSprintingPose ? -0.36 : -0.39) + this.weaponKickZ;
 
     const activeVm = this.getOrCreateViewmodel(this.activeWeapon);
@@ -6653,9 +6938,17 @@ export class FpsEngine {
     );
     this.weaponPivot.position.z = THREE.MathUtils.damp(this.weaponPivot.position.z, vmTargetZ, 16, dt);
 
-    const targetRotX = this.isReloading ? -0.45 : isSprintingPose ? -0.08 : this.weaponKickRotX;
-    const targetRotY = this.isReloading ? 0 : isSprintingPose ? 0.28 : 0;
-    const targetRotZ = this.isReloading ? 0.35 : isSprintingPose ? 0.22 : 0;
+    const targetRotX = this.isReloading
+      ? -0.45
+      : isSprintingPose
+      ? -0.08
+      : this.weaponKickRotX + this.lookSwayY * 0.65 * swayMult;
+    const targetRotY = this.isReloading ? 0 : isSprintingPose ? 0.28 : -this.lookSwayX * 0.85 * swayMult;
+    const targetRotZ = this.isReloading
+      ? 0.35
+      : isSprintingPose
+      ? 0.22
+      : this.strafeRoll * 1.4 - this.lookSwayX * 0.55 * swayMult;
     this.weaponPivot.rotation.x = THREE.MathUtils.damp(this.weaponPivot.rotation.x, targetRotX, 14, dt);
     this.weaponPivot.rotation.y = THREE.MathUtils.damp(this.weaponPivot.rotation.y, targetRotY, 12, dt);
     this.weaponPivot.rotation.z = THREE.MathUtils.damp(this.weaponPivot.rotation.z, targetRotZ, 14, dt);
@@ -7047,12 +7340,36 @@ export class FpsEngine {
       if (bot.grenadeCooldown > 0) bot.grenadeCooldown -= dt;
       bot.losTimer -= dt;
 
-      // Check if bot is riding inside a friendly multi-seat vehicle
+      // Check if bot is riding inside or driving/piloting a vehicle
       const botVeh = bot.vehicleId
         ? this.arena.vehicles.find((vv) => vv.id === bot.vehicleId && !vv.destroyed)
         : undefined;
       if (botVeh && bot.vehicleSeat !== null && bot.vehicleSeat !== undefined) {
         const seatIdx = bot.vehicleSeat;
+
+        // Disembark cleanly if vehicle health is critical (<18%)
+        if (botVeh.health < botVeh.maxHealth * 0.18) {
+          botVeh.seats[seatIdx] = null;
+          bot.vehicleId = null;
+          bot.vehicleSeat = null;
+          bot.targetVehicleId = null;
+          const exitSide = seatIdx % 2 === 0 ? -3.4 : 3.4;
+          bot.position.set(
+            botVeh.position.x + Math.cos(botVeh.yaw) * exitSide,
+            botVeh.position.y + 0.5,
+            botVeh.position.z - Math.sin(botVeh.yaw) * exitSide
+          );
+          resolveHorizontalCollision(bot.position, 0.5, 1.8, this.arena);
+          bot.position.y = groundHeightAt(bot.position.x, bot.position.z, bot.position.y + 1.2, this.arena);
+          botRig.root.position.copy(bot.position);
+          botRig.root.visible = true;
+          continue;
+        }
+
+        if (seatIdx === 0) {
+          this.updateBotDrivenVehicle(bot, botVeh, dt, diffParams);
+        }
+
         const seatWorld = this.getSeatWorldPos(botVeh, seatIdx);
         bot.position.copy(seatWorld);
         botRig.root.position.copy(seatWorld);
@@ -7064,20 +7381,17 @@ export class FpsEngine {
           ((botVeh.type === 'tank' || botVeh.type === 'heavy_tank') && seatIdx >= 1);
         botRig.root.visible = openVehicle;
 
-        // Disembark if vehicle health is critical (<18%) or unmanned on foot long
-        if (botVeh.health < botVeh.maxHealth * 0.18) {
-          botVeh.seats[seatIdx] = null;
-          bot.vehicleId = null;
-          bot.vehicleSeat = null;
-          botRig.root.visible = true;
+        if (seatIdx === 0) {
+          bot.yaw = botVeh.yaw;
+          botRig.root.rotation.y = botVeh.yaw;
           continue;
         }
 
-        // Scan for visible enemies from mounted seat
+        // Scan for visible enemies from Gunner / Passenger seat
         const isHeliSeat = botVeh.type === 'attack_heli';
         const seatEye = _vecA.set(seatWorld.x, seatWorld.y + 1.4, seatWorld.z);
         let mountedTarget: CombatantActor | null = null;
-        let bestDist = isHeliSeat ? 160 : 96;
+        let bestDist = isHeliSeat ? 165 : 105;
         for (const other of this.actors) {
           if (!other.alive || other.id === bot.id || (!this.isFfaLike() && other.team === bot.team)) continue;
           const d = seatWorld.distanceTo(other.position);
@@ -7124,7 +7438,7 @@ export class FpsEngine {
                 botVeh.muzzlePoint.getWorldPosition(muzzleWorld);
                 botVeh.muzzleFlash.visible = true;
                 this.vehicleFlashTimer = 0.05;
-                this.vehicleCoaxCooldowns.set(botVeh.id, 0.18);
+                this.vehicleCoaxCooldowns.set(botVeh.id, 0.2);
               } else {
                 botVeh.ammo = Math.max(0, botVeh.ammo - 1);
                 botVeh.muzzlePoint.getWorldPosition(muzzleWorld);
@@ -7153,7 +7467,8 @@ export class FpsEngine {
                 bot.team,
                 isHeliSeat ? '30mm M230 (AI)' : isApc ? '20mm RWS (AI)' : '.50 MG (AI)',
                 isHeliSeat ? 0xffb703 : isApc ? 0xff922b : 0xfef08a,
-                isHeliSeat || isApc ? 1.8 : undefined
+                isHeliSeat || isApc ? 1.8 : undefined,
+                isHeliSeat || isApc ? 'ap' : 'heavy'
               );
             }
           } else if (seatIdx >= 2 && bot.fireCooldown <= 0) {
@@ -7166,21 +7481,88 @@ export class FpsEngine {
         continue;
       }
 
-      // Friendly bots can board free gunner/passenger seats on active friendly vehicles
-      if (!this.isFfaLike() && bot.team === this.player.team && Math.random() < 0.025) {
-        for (const v of this.arena.vehicles) {
-          if (v.destroyed) continue;
-          if (!this.isFriendlyOccupiedVehicle(v, bot.team) && this.activeVehicle !== v) continue;
-          if (this.isEnemyOccupiedVehicle(v, bot.team)) continue;
-          const freeGunner = v.seats[1] === null ? 1 : v.seats.findIndex((s, idx) => idx >= 1 && s === null);
-          if (freeGunner > 0 && bot.position.distanceTo(v.position) < 6.5) {
-            v.seats[freeGunner] = bot.id;
-            bot.vehicleId = v.id;
-            bot.vehicleSeat = freeGunner;
-            break;
+      // Both Blue and Red bots seek and board available vehicles (Driver Seat 0 or free Gunner seats)
+      if (this.arena.vehicles.length > 0 && this.config.matchMode !== 'gun_game') {
+        if (bot.targetVehicleId) {
+          const tv = this.arena.vehicles.find((vv) => vv.id === bot.targetVehicleId);
+          const reservedForPlayer =
+            tv &&
+            !this.isFfaLike() &&
+            tv.teamHint === this.player?.team &&
+            tv.seats[0] === null &&
+            this.player.alive &&
+            this.player.position.distanceTo(tv.position) < 9.5;
+          if (
+            !tv ||
+            tv.destroyed ||
+            tv.health < tv.maxHealth * 0.45 ||
+            this.isEnemyOccupiedVehicle(tv, bot.team) ||
+            reservedForPlayer
+          ) {
+            bot.targetVehicleId = null;
+          } else {
+            const seatToClaim =
+              tv.seats[0] === null
+                ? 0
+                : tv.seats[1] === null
+                ? 1
+                : tv.seats.findIndex((s, idx) => idx >= 1 && s === null);
+            if (seatToClaim === -1) {
+              bot.targetVehicleId = null;
+            } else if (bot.position.distanceTo(tv.position) < 6.4) {
+              tv.seats[seatToClaim] = bot.id;
+              bot.vehicleId = tv.id;
+              bot.vehicleSeat = seatToClaim;
+              bot.targetVehicleId = null;
+              bot.vehStuckTimer = 0;
+              bot.vehReverseTimer = 0;
+              continue;
+            }
+          }
+        } else if (Math.random() < 0.03) {
+          let bestVeh: VehicleNode | null = null;
+          let bestScoreDist = 52;
+          for (const v of this.arena.vehicles) {
+            if (v.destroyed || v.health < v.maxHealth * 0.5) continue;
+            if (this.isEnemyOccupiedVehicle(v, bot.team)) continue;
+            // Respect human teammates walking straight up to an empty driver seat
+            if (
+              !this.isFfaLike() &&
+              v.seats[0] === null &&
+              bot.team === this.player?.team &&
+              this.player.alive &&
+              this.player.position.distanceTo(v.position) < 11
+            ) {
+              continue;
+            }
+            // Don't take an enemy base-hinted vehicle unless closer than 20m or already contested
+            if (!this.isFfaLike() && v.teamHint !== 'neutral' && v.teamHint !== bot.team && bot.position.distanceTo(v.position) > 22) {
+              continue;
+            }
+            const freeSeat =
+              v.seats[0] === null
+                ? 0
+                : v.seats[1] === null
+                ? 1
+                : v.seats.findIndex((s, idx) => idx >= 1 && s === null);
+            if (freeSeat === -1) continue;
+            // Avoid clustering multiple bots chasing the exact same Seat 0
+            if (
+              freeSeat === 0 &&
+              this.actors.some((a) => a.id !== bot.id && a.alive && a.targetVehicleId === v.id)
+            ) {
+              continue;
+            }
+            const d = bot.position.distanceTo(v.position);
+            if (d < bestScoreDist) {
+              bestScoreDist = d;
+              bestVeh = v;
+            }
+          }
+          if (bestVeh) {
+            bot.targetVehicleId = bestVeh.id;
           }
         }
-        if (bot.vehicleId) continue;
       }
 
       const eyePos = _vecA.set(bot.position.x, bot.position.y + 1.55, bot.position.z);
@@ -7284,7 +7666,14 @@ export class FpsEngine {
         bot.targetEnemyId = null;
 
         let navTarget: THREE.Vector3 | null = null;
-        if (bot.health < 50) {
+        if (bot.targetVehicleId) {
+          const tv = this.arena.vehicles.find((vv) => vv.id === bot.targetVehicleId && !vv.destroyed);
+          if (tv) {
+            navTarget = tv.position;
+            moveSpeed *= 1.18;
+          }
+        }
+        if (!navTarget && bot.health < 50) {
           let bestMedDist = 36;
           for (const pk of this.arena.pickups) {
             if (pk.type === 'health' && pk.active) {
@@ -7417,8 +7806,563 @@ export class FpsEngine {
         bot.id,
         bot.team,
         spec.shortName,
-        spec.tracerColor
+        spec.tracerColor,
+        undefined,
+        getWeaponCaliberClass(bot.weaponId)
       );
+    }
+  }
+
+  private updateBotDrivenVehicle(
+    bot: CombatantActor,
+    v: VehicleNode,
+    dt: number,
+    diffParams: {
+      speed: number;
+      reaction: number;
+      spreadMult: number;
+      fireRateMult: number;
+    }
+  ) {
+    // Find best enemy target (vehicles & helicopters prioritized for heavy armor/helis)
+    const eye = _vecA.set(v.position.x, v.position.y + 2.4, v.position.z);
+    let bestEnemy: CombatantActor | null = null;
+    let bestEnemyVehicle: VehicleNode | null = null;
+    let bestScore = Infinity;
+
+    const maxSenseRange = v.type === 'attack_heli' ? 195 : 145;
+    for (const other of this.actors) {
+      if (!other.alive || other.id === bot.id || (!this.isFfaLike() && other.team === bot.team)) continue;
+      const d = v.position.distanceTo(other.position);
+      if (d > maxSenseRange) continue;
+      const targetPt = _vecB.set(other.position.x, other.position.y + 1.35, other.position.z);
+      if (!this.hasLineOfSight(eye, targetPt)) continue;
+      const inVehBonus = other.vehicleId ? 0.68 : 1.0;
+      const score = d * inVehBonus;
+      if (score < bestScore) {
+        bestScore = score;
+        bestEnemy = other;
+        bestEnemyVehicle = other.vehicleId
+          ? this.arena.vehicles.find((vv) => vv.id === other.vehicleId && !vv.destroyed) ?? null
+          : null;
+      }
+    }
+
+    const wrapAngle = (a: number) => {
+      let r = a;
+      while (r > Math.PI) r -= Math.PI * 2;
+      while (r < -Math.PI) r += Math.PI * 2;
+      return r;
+    };
+
+    // ==================== AI ATTACK HELICOPTER PILOTING ====================
+    if (v.type === 'attack_heli') {
+      v.rotorRpm = Math.min(1, v.rotorRpm + dt * 0.62);
+      const spoolLift = THREE.MathUtils.clamp((v.rotorRpm - 0.35) / 0.65, 0, 1);
+      const floorY = groundHeightAt(v.position.x, v.position.z, v.position.y + 0.6, this.arena);
+      const maxAlt = this.arena.mapId === 'bunker' ? 38 : 90;
+      const desiredAlt = Math.min(maxAlt, floorY + (bestEnemy ? 21 : 25));
+
+      let navX = 0;
+      let navZ = 0;
+      if (bestEnemy) {
+        const orbitAngle = performance.now() * 0.00028 + (bot.id.charCodeAt(0) % 7);
+        const standoff = 62;
+        navX = bestEnemy.position.x + Math.cos(orbitAngle) * standoff;
+        navZ = bestEnemy.position.z + Math.sin(orbitAngle) * standoff;
+      } else {
+        const wp = this.arena.waypoints[bot.waypointIdx];
+        if (Math.hypot(v.position.x - wp.x, v.position.z - wp.z) < 18) {
+          bot.waypointIdx = Math.floor(Math.random() * this.arena.waypoints.length);
+        }
+        navX = this.arena.waypoints[bot.waypointIdx].x;
+        navZ = this.arena.waypoints[bot.waypointIdx].z;
+      }
+
+      const safeLim = this.arena.halfSize - 20;
+      navX = THREE.MathUtils.clamp(navX, -safeLim, safeLim);
+      navZ = THREE.MathUtils.clamp(navZ, -safeLim, safeLim);
+
+      const aimX = bestEnemy ? bestEnemy.position.x : navX;
+      const aimZ = bestEnemy ? bestEnemy.position.z : navZ;
+      const desiredYaw = Math.atan2(-(aimX - v.position.x), -(aimZ - v.position.z));
+      const yawErr = wrapAngle(desiredYaw - v.yaw);
+      v.yaw += THREE.MathUtils.clamp(yawErr * 2.2, -1.5, 1.5) * dt;
+
+      const toNavX = navX - v.position.x;
+      const toNavZ = navZ - v.position.z;
+      const toNavDist = Math.max(0.1, Math.hypot(toNavX, toNavZ));
+      const worldMoveX = (toNavX / toNavDist) * Math.min(24, toNavDist * 0.45) * spoolLift;
+      const worldMoveZ = (toNavZ / toNavDist) * Math.min(24, toNavDist * 0.45) * spoolLift;
+
+      const fwdX = -Math.sin(v.yaw);
+      const fwdZ = -Math.cos(v.yaw);
+      const rightX = Math.cos(v.yaw);
+      const rightZ = -Math.sin(v.yaw);
+      const targetFwdSpeed = worldMoveX * fwdX + worldMoveZ * fwdZ;
+      const targetStrafeSpeed = worldMoveX * rightX + worldMoveZ * rightZ;
+
+      v.speed = THREE.MathUtils.damp(v.speed, targetFwdSpeed, 2.4, dt);
+      const altErr = desiredAlt - v.position.y;
+      const targetVy = THREE.MathUtils.clamp(altErr * 1.4, -8, 10) * spoolLift;
+      v.vy = THREE.MathUtils.damp(v.vy, targetVy, 3.6, dt);
+
+      v.position.x += (fwdX * v.speed + rightX * targetStrafeSpeed * 0.65) * dt;
+      v.position.z += (fwdZ * v.speed + rightZ * targetStrafeSpeed * 0.65) * dt;
+      v.position.y += v.vy * dt;
+
+      resolveHorizontalCollision(v.position, 2.85, 2.6, this.arena);
+      const newFloor = groundHeightAt(v.position.x, v.position.z, v.position.y + 0.6, this.arena);
+      v.position.y = THREE.MathUtils.clamp(v.position.y, newFloor + 0.15, maxAlt);
+      v.position.x = THREE.MathUtils.clamp(v.position.x, -safeLim, safeLim);
+      v.position.z = THREE.MathUtils.clamp(v.position.z, -safeLim, safeLim);
+
+      const pitchTilt = THREE.MathUtils.clamp(-(v.speed / 34) * 0.24, -0.28, 0.18);
+      const rollTilt = THREE.MathUtils.clamp(-(targetStrafeSpeed / 24) * 0.24 - yawErr * 0.15, -0.3, 0.3);
+      v.chassisGroup.rotation.x = THREE.MathUtils.damp(v.chassisGroup.rotation.x, pitchTilt, 5.5, dt);
+      v.chassisGroup.rotation.z = THREE.MathUtils.damp(v.chassisGroup.rotation.z, rollTilt, 5.5, dt);
+      v.root.position.copy(v.position);
+      v.root.rotation.y = v.yaw;
+
+      // Rotor wash dust if hovering low
+      if (v.position.y - newFloor < 10.5 && v.rotorRpm > 0.55 && Math.random() < dt * 9) {
+        const ang = Math.random() * Math.PI * 2;
+        const rad = 1.6 + Math.random() * 2.2;
+        this.spawnSmokePuff(
+          new THREE.Vector3(v.position.x + Math.cos(ang) * rad, newFloor + 0.35, v.position.z + Math.sin(ang) * rad),
+          new THREE.Vector3(Math.cos(ang) * 3.0, 0.85, Math.sin(ang) * 3.0),
+          0.65,
+          0.35,
+          1.45
+        );
+      }
+
+      // Pilot Hydra-70 Rockets (or rearm pause when empty)
+      if (v.ammo <= 0 && v.fireCooldown <= 0) {
+        v.ammo = v.maxAmmo;
+        v.fireCooldown = 5.0;
+      } else if (
+        bestEnemy &&
+        v.rotorRpm > 0.65 &&
+        v.position.y - newFloor > 5 &&
+        Math.abs(yawErr) < 0.32 &&
+        v.fireCooldown <= 0 &&
+        v.ammo > 0
+      ) {
+        const podSide = v.ammo % 2 === 0 ? -1.48 : 1.48;
+        v.ammo = Math.max(0, v.ammo - 1);
+        v.fireCooldown = (v.ammo % 2 === 1 ? 0.34 : 1.85) / diffParams.fireRateMult;
+        const podWorld = new THREE.Vector3(podSide, 0.84, -1.18);
+        v.chassisGroup.localToWorld(podWorld);
+        const tTarget = bestEnemyVehicle
+          ? new THREE.Vector3(bestEnemyVehicle.position.x, bestEnemyVehicle.position.y + 1.0, bestEnemyVehicle.position.z)
+          : new THREE.Vector3(bestEnemy.position.x, bestEnemy.position.y + 1.0, bestEnemy.position.z);
+        const rocketDir = tTarget
+          .sub(podWorld)
+          .normalize()
+          .add(
+            new THREE.Vector3(
+              (Math.random() - 0.5) * 0.05 * diffParams.spreadMult,
+              (Math.random() - 0.5) * 0.03 * diffParams.spreadMult,
+              (Math.random() - 0.5) * 0.05 * diffParams.spreadMult
+            )
+          )
+          .normalize();
+        const distP = v.position.distanceTo(this.player.position);
+        soundEngine.playHeliRocket(THREE.MathUtils.clamp(1 - distP / 120, 0.08, 0.68));
+        this.spawnRocket(
+          podWorld,
+          rocketDir,
+          bot.id,
+          bot.team,
+          6.2,
+          115,
+          'Hydra-70 (AI)',
+          'none',
+          130,
+          0.07,
+          null,
+          null,
+          false
+        );
+      }
+
+      // If gunner seat is unmanned, pilot also fires nose 30mm autocannon bursts
+      if (v.seats[1] === null && bestEnemy && v.rotorRpm > 0.6) {
+        if (v.secondaryAmmo <= 0 && (this.vehicleCoaxCooldowns.get(v.id) ?? 0) <= 0) {
+          v.secondaryAmmo = v.secondaryMaxAmmo;
+          this.vehicleCoaxCooldowns.set(v.id, 4.5);
+        } else if ((this.vehicleCoaxCooldowns.get(v.id) ?? 0) <= 0 && v.secondaryAmmo > 0) {
+          const dx = bestEnemy.position.x - v.position.x;
+          const dz = bestEnemy.position.z - v.position.z;
+          const dy = bestEnemy.position.y + 1.15 - (v.position.y + 0.8);
+          const worldYaw = Math.atan2(-dx, -dz);
+          const horiz = Math.max(0.1, Math.hypot(dx, dz));
+          v.turretYaw = wrapAngle(worldYaw - v.yaw);
+          v.turretPitch = THREE.MathUtils.clamp(Math.atan2(dy, horiz), -0.82, 0.35);
+          v.turretGroup.rotation.y = v.turretYaw;
+          v.barrelPivot.rotation.x = v.turretPitch;
+
+          v.secondaryAmmo = Math.max(0, v.secondaryAmmo - 1);
+          this.vehicleCoaxCooldowns.set(v.id, 0.24 / diffParams.fireRateMult);
+          const muzzleWorld = new THREE.Vector3();
+          v.muzzlePoint.getWorldPosition(muzzleWorld);
+          v.muzzleFlash.visible = true;
+          this.vehicleFlashTimer = 0.05;
+          const shotDir = new THREE.Vector3(dx, dy, dz)
+            .normalize()
+            .add(
+              new THREE.Vector3(
+                (Math.random() - 0.5) * 0.03 * diffParams.spreadMult,
+                (Math.random() - 0.5) * 0.03 * diffParams.spreadMult,
+                (Math.random() - 0.5) * 0.03 * diffParams.spreadMult
+              )
+            )
+            .normalize();
+          const distP = v.position.distanceTo(this.player.position);
+          soundEngine.playChainGun30mm(THREE.MathUtils.clamp(1 - distP / 100, 0.06, 0.5));
+          this.spawnBallisticBullet(
+            muzzleWorld.clone(),
+            muzzleWorld.clone(),
+            shotDir,
+            340,
+            0.24,
+            26,
+            1.5,
+            320,
+            bot.id,
+            bot.team,
+            '30mm M230 (AI)',
+            0xffb703,
+            1.8,
+            'ap'
+          );
+        }
+      }
+      return;
+    }
+
+    // ==================== AI GROUND VEHICLE DRIVING & COMBAT ====================
+    const isArmor = v.type === 'tank' || v.type === 'heavy_tank';
+    const isApc = v.type === 'apc';
+    const maxFwd =
+      v.type === 'heavy_tank' ? 10.6 : v.type === 'tank' ? 12.6 : isApc ? 15.5 : v.type === 'buggy' ? 21.5 : 18.0;
+    const maxRev = isArmor ? -5.8 : -7.5;
+    const accelRate =
+      v.type === 'heavy_tank' ? 10.5 : v.type === 'tank' ? 13.0 : isApc ? 15.5 : 21.0;
+    const turnRate = isArmor ? 1.35 : isApc ? 1.55 : 1.95;
+    const vehRadius = v.type === 'heavy_tank' ? 2.45 : v.type === 'tank' ? 2.15 : isApc ? 2.3 : 1.75;
+
+    let goalX = 0;
+    let goalZ = 0;
+    const desiredStandOff = isArmor ? 36 : isApc ? 28 : 20;
+    if (bestEnemy) {
+      const dxE = bestEnemy.position.x - v.position.x;
+      const dzE = bestEnemy.position.z - v.position.z;
+      const dE = Math.hypot(dxE, dzE);
+      if (dE > desiredStandOff + 5) {
+        goalX = bestEnemy.position.x;
+        goalZ = bestEnemy.position.z;
+      } else {
+        // Circle/strafe around enemy at standoff distance
+        const ang = Math.atan2(v.position.z - bestEnemy.position.z, v.position.x - bestEnemy.position.x) + 0.65 * bot.strafeDir;
+        goalX = bestEnemy.position.x + Math.cos(ang) * desiredStandOff;
+        goalZ = bestEnemy.position.z + Math.sin(ang) * desiredStandOff;
+      }
+    } else {
+      const wp = this.arena.waypoints[bot.waypointIdx];
+      if (Math.hypot(v.position.x - wp.x, v.position.z - wp.z) < 9.5) {
+        bot.waypointIdx = Math.floor(Math.random() * this.arena.waypoints.length);
+      }
+      goalX = this.arena.waypoints[bot.waypointIdx].x;
+      goalZ = this.arena.waypoints[bot.waypointIdx].z;
+    }
+
+    const lim = this.arena.halfSize - 14;
+    goalX = THREE.MathUtils.clamp(goalX, -lim, lim);
+    goalZ = THREE.MathUtils.clamp(goalZ, -lim, lim);
+
+    let throttle = 0;
+    let steerInput = 0;
+    if ((bot.vehReverseTimer ?? 0) > 0) {
+      bot.vehReverseTimer = Math.max(0, (bot.vehReverseTimer ?? 0) - dt);
+      throttle = -0.85;
+      steerInput = bot.vehReverseSteer ?? 1;
+    } else {
+      const desiredYaw = Math.atan2(-(goalX - v.position.x), -(goalZ - v.position.z));
+      const yawErr = wrapAngle(desiredYaw - v.yaw);
+      steerInput = THREE.MathUtils.clamp(yawErr * 1.4, -1, 1);
+      throttle = Math.abs(yawErr) > 1.35 ? (isArmor ? 0.25 : 0.45) : 0.88;
+    }
+
+    const prevSpeed = v.speed;
+    if (throttle > 0) {
+      v.speed = Math.min(maxFwd * throttle, v.speed + accelRate * dt);
+    } else if (throttle < 0) {
+      v.speed = Math.max(maxRev, v.speed - accelRate * 1.15 * dt);
+    } else {
+      v.speed = THREE.MathUtils.damp(v.speed, 0, 3.2, dt);
+    }
+
+    if (Math.abs(steerInput) > 0.02) {
+      if (isArmor) {
+        const dirSign = v.speed < -0.5 ? -1 : 1;
+        v.yaw += steerInput * turnRate * dirSign * dt;
+      } else if (Math.abs(v.speed) > 0.35) {
+        const speedFactor = THREE.MathUtils.clamp(Math.abs(v.speed) / 8, 0.28, 1.0);
+        const dirSign = v.speed >= 0 ? 1 : -1;
+        v.yaw += steerInput * turnRate * speedFactor * dirSign * dt;
+      }
+    }
+
+    const prevX = v.position.x;
+    const prevZ = v.position.z;
+    const moveDist = v.speed * dt;
+    v.position.x += -Math.sin(v.yaw) * moveDist;
+    v.position.z += -Math.cos(v.yaw) * moveDist;
+
+    // Ramming emplacements & destructible walls
+    const preRamSpeed = Math.abs(v.speed);
+    const nowMs = performance.now();
+    if (preRamSpeed >= 4.2) {
+      for (const mg of this.arena.mountedMgs) {
+        if (mg.destroyed || Math.abs(v.position.y - mg.position.y) > 2.3) continue;
+        if (Math.hypot(v.position.x - mg.position.x, v.position.z - mg.position.z) < vehRadius + 1.3) {
+          this.destroyMountedMg(mg, v.position, bot, isArmor || isApc ? 'Armor Ram' : 'Vehicle Ram');
+          v.speed *= isArmor || isApc ? 0.85 : 0.7;
+        }
+      }
+      if ((isArmor || isApc) && preRamSpeed >= 4.5) {
+        for (const wall of this.arena.destructibleWalls) {
+          if (wall.stage >= 3) continue;
+          if (v.position.y >= wall.position.y + wall.size.y - 0.2 || v.position.y + 2.3 <= wall.position.y + 0.05) {
+            continue;
+          }
+          const halfX = wall.size.x * 0.5;
+          const halfZ = wall.size.z * 0.5;
+          const cX = THREE.MathUtils.clamp(v.position.x, wall.position.x - halfX, wall.position.x + halfX);
+          const cZ = THREE.MathUtils.clamp(v.position.z, wall.position.z - halfZ, wall.position.z + halfZ);
+          const dxW = v.position.x - cX;
+          const dzW = v.position.z - cZ;
+          const checkR = vehRadius + 0.45;
+          if (dxW * dxW + dzW * dzW <= checkR * checkR) {
+            const cdUntil = this.wallRamCooldowns.get(wall.id) ?? 0;
+            if (nowMs >= cdUntil) {
+              this.wallRamCooldowns.set(wall.id, nowMs + 320);
+              const ramDmg = Math.round(preRamSpeed * (v.type === 'heavy_tank' ? 24 : 18));
+              this.damageDestructibleWall(wall, ramDmg, new THREE.Vector3(cX, v.position.y + 1.1, cZ));
+              v.speed *= wall.stage >= 3 ? 0.78 : 0.35;
+            }
+          }
+        }
+      }
+    }
+
+    resolveHorizontalCollision(v.position, vehRadius, 2.3, this.arena);
+
+    for (const otherV of this.arena.vehicles) {
+      if (otherV.id === v.id) continue;
+      if (Math.abs(v.position.y - otherV.position.y) > 3.2) continue;
+      const dx = v.position.x - otherV.position.x;
+      const dz = v.position.z - otherV.position.z;
+      const otherR =
+        otherV.type === 'heavy_tank'
+          ? 2.45
+          : otherV.type === 'tank'
+          ? 2.15
+          : otherV.type === 'apc'
+          ? 2.3
+          : otherV.type === 'attack_heli'
+          ? 2.85
+          : 1.75;
+      const minSep = vehRadius + otherR;
+      const dSq = dx * dx + dz * dz;
+      if (dSq > 0.0001 && dSq < minSep * minSep) {
+        const d = Math.sqrt(dSq);
+        const push = minSep - d;
+        v.position.x += (dx / d) * push;
+        v.position.z += (dz / d) * push;
+        v.speed *= 0.55;
+      }
+    }
+
+    const actualMoved = Math.hypot(v.position.x - prevX, v.position.z - prevZ);
+    if ((bot.vehReverseTimer ?? 0) <= 0) {
+      if (Math.abs(moveDist) > 0.02 && actualMoved < Math.abs(moveDist) * 0.35) {
+        bot.vehStuckTimer = (bot.vehStuckTimer ?? 0) + dt;
+        if (bot.vehStuckTimer > 0.6) {
+          bot.vehStuckTimer = 0;
+          bot.vehReverseTimer = 1.15;
+          bot.vehReverseSteer = Math.random() > 0.5 ? 1 : -1;
+        }
+      } else {
+        bot.vehStuckTimer = 0;
+      }
+    }
+
+    const targetY = groundHeightAt(v.position.x, v.position.z, v.position.y + 0.5, this.arena);
+    v.position.y = THREE.MathUtils.damp(v.position.y, targetY, 14, dt);
+
+    const longAccel = THREE.MathUtils.clamp((v.speed - prevSpeed) / Math.max(0.008, dt), -25, 25);
+    const targetPitchTilt = THREE.MathUtils.clamp(-longAccel * (isArmor ? 0.0014 : 0.0028), -0.06, 0.06);
+    const targetRollTilt = THREE.MathUtils.clamp(
+      steerInput * (v.speed / maxFwd) * (isArmor ? 0.02 : 0.075),
+      -0.08,
+      0.08
+    );
+    v.chassisGroup.rotation.x = THREE.MathUtils.damp(v.chassisGroup.rotation.x, targetPitchTilt, 10, dt);
+    v.chassisGroup.rotation.z = THREE.MathUtils.damp(v.chassisGroup.rotation.z, targetRollTilt, 10, dt);
+
+    v.root.position.copy(v.position);
+    v.root.rotation.y = v.yaw;
+    const wheelRadius = isArmor ? 0.4 : 0.48;
+    for (const w of v.wheels) {
+      w.rotation.x -= (v.speed / wheelRadius) * dt;
+    }
+
+    // Roadkill / friendly push
+    if (preRamSpeed > 6.5) {
+      if (Math.random() < dt * 10) {
+        const backX = v.position.x + Math.sin(v.yaw) * 2.2;
+        const backZ = v.position.z + Math.cos(v.yaw) * 2.2;
+        this.spawnSmokePuff(
+          new THREE.Vector3(backX, v.position.y + 0.35, backZ),
+          new THREE.Vector3((Math.random() - 0.5) * 1.1, 0.9, (Math.random() - 0.5) * 1.1),
+          0.5,
+          0.3,
+          1.3
+        );
+      }
+      for (const other of this.actors) {
+        if (!other.alive || other.vehicleId || v.seats.includes(other.id)) continue;
+        const dist = Math.hypot(other.position.x - v.position.x, other.position.z - v.position.z);
+        if (dist < vehRadius + 0.65 && Math.abs(other.position.y - v.position.y) < 2.2) {
+          if (this.isFfaLike() || other.team !== bot.team) {
+            this.applyDamage(other, bot, Math.round(preRamSpeed * 10), false, isArmor || isApc ? 'Armor Ram' : 'Vehicle Ram');
+          } else {
+            const nx = (other.position.x - v.position.x) / Math.max(0.1, dist);
+            const nz = (other.position.z - v.position.z) / Math.max(0.1, dist);
+            other.position.x = v.position.x + nx * (vehRadius + 0.85);
+            other.position.z = v.position.z + nz * (vehRadius + 0.85);
+          }
+        }
+      }
+    }
+
+    // Turret aiming & firing for Driver seat (Tanks fire main cannon; light vehicles/APCs fire if Gunner seat empty)
+    const canDriverFire = isArmor || v.seats[1] === null;
+    if (canDriverFire && bestEnemy) {
+      const targetPt = bestEnemyVehicle
+        ? new THREE.Vector3(bestEnemyVehicle.position.x, bestEnemyVehicle.position.y + 1.0, bestEnemyVehicle.position.z)
+        : new THREE.Vector3(bestEnemy.position.x, bestEnemy.position.y + 1.15, bestEnemy.position.z);
+      const dx = targetPt.x - v.position.x;
+      const dz = targetPt.z - v.position.z;
+      const dy = targetPt.y - (v.position.y + 2.0);
+      const horiz = Math.max(0.1, Math.hypot(dx, dz));
+      const desiredTurretRelYaw = wrapAngle(Math.atan2(-dx, -dz) - v.yaw);
+      const desiredTurretPitch = THREE.MathUtils.clamp(Math.atan2(dy, horiz), -0.22, 0.42);
+      const turretYawErr = wrapAngle(desiredTurretRelYaw - v.turretYaw);
+      v.turretYaw = wrapAngle(v.turretYaw + THREE.MathUtils.clamp(turretYawErr * 3.8, -2.4, 2.4) * dt);
+      v.turretPitch = THREE.MathUtils.damp(v.turretPitch, desiredTurretPitch, 6, dt);
+      v.turretGroup.rotation.y = v.turretYaw;
+      v.barrelPivot.rotation.x = v.turretPitch;
+
+      if (v.ammo <= 0 && v.fireCooldown <= 0) {
+        v.ammo = v.maxAmmo;
+        v.fireCooldown = 5.5;
+      } else if (v.fireCooldown <= 0 && v.ammo > 0 && Math.abs(turretYawErr) < 0.22) {
+        const muzzleWorld = new THREE.Vector3();
+        v.muzzlePoint.getWorldPosition(muzzleWorld);
+        const distP = v.position.distanceTo(this.player.position);
+        const vol = THREE.MathUtils.clamp(1 - distP / 110, 0.06, 0.65);
+
+        if (isArmor && horiz > 10) {
+          const isHeavy = v.type === 'heavy_tank';
+          v.ammo = Math.max(0, v.ammo - 1);
+          v.fireCooldown = (isHeavy ? 2.8 : 2.35) / diffParams.fireRateMult;
+          v.barrelRecoilGroup.position.z = isHeavy ? 0.62 : 0.45;
+          v.muzzleFlash.visible = true;
+          this.vehicleFlashTimer = 0.06;
+          soundEngine.playCannonFire(vol);
+
+          const aimDir = targetPt
+            .clone()
+            .sub(muzzleWorld)
+            .normalize()
+            .add(
+              new THREE.Vector3(
+                (Math.random() - 0.5) * 0.024 * diffParams.spreadMult,
+                (Math.random() - 0.5) * 0.018 * diffParams.spreadMult,
+                (Math.random() - 0.5) * 0.024 * diffParams.spreadMult
+              )
+            )
+            .normalize();
+          this.spawnRocket(
+            muzzleWorld,
+            aimDir,
+            bot.id,
+            bot.team,
+            isHeavy ? 7.6 : 6.4,
+            isHeavy ? 175 : 140,
+            isHeavy ? '120mm APHE (AI)' : '105mm HE (AI)',
+            'none',
+            isHeavy ? 105 : 90,
+            0.2,
+            null,
+            null,
+            false
+          );
+          this.spawnSmokePuff(
+            muzzleWorld.clone().addScaledVector(aimDir, 0.5),
+            aimDir.clone().multiplyScalar(2.6),
+            0.8,
+            0.55,
+            2.2
+          );
+        } else if (!isArmor) {
+          v.ammo = Math.max(0, v.ammo - 1);
+          v.fireCooldown = (isApc ? 0.28 : 0.22) / diffParams.fireRateMult;
+          v.barrelRecoilGroup.position.z = 0.1;
+          v.muzzleFlash.visible = true;
+          this.vehicleFlashTimer = 0.05;
+          if (isApc) soundEngine.playAutocannonFire(vol);
+          else soundEngine.playGunshot('hmg', vol);
+
+          const shotDir = targetPt
+            .clone()
+            .sub(muzzleWorld)
+            .normalize()
+            .add(
+              new THREE.Vector3(
+                (Math.random() - 0.5) * 0.032 * diffParams.spreadMult,
+                (Math.random() - 0.5) * 0.032 * diffParams.spreadMult,
+                (Math.random() - 0.5) * 0.032 * diffParams.spreadMult
+              )
+            )
+            .normalize();
+          this.spawnBallisticBullet(
+            muzzleWorld.clone(),
+            muzzleWorld.clone(),
+            shotDir,
+            isApc ? 315 : 300,
+            0.34,
+            isApc ? 32 : 24,
+            1.5,
+            isApc ? 260 : 210,
+            bot.id,
+            bot.team,
+            isApc ? '20mm RWS (AI)' : '.50 MG (AI)',
+            isApc ? 0xff922b : 0xfef08a,
+            isApc ? 1.8 : undefined,
+            isApc ? 'ap' : 'heavy'
+          );
+        }
+      }
+    } else if (canDriverFire) {
+      v.turretYaw = wrapAngle(THREE.MathUtils.damp(v.turretYaw, 0, 3.2, dt));
+      v.turretPitch = THREE.MathUtils.damp(v.turretPitch, 0, 4.0, dt);
+      v.turretGroup.rotation.y = v.turretYaw;
+      v.barrelPivot.rotation.x = v.turretPitch;
     }
   }
 
@@ -7576,6 +8520,7 @@ export class FpsEngine {
       if (coaxCd > 0) this.vehicleCoaxCooldowns.set(v.id, Math.max(0, coaxCd - dt));
       v.barrelRecoilGroup.position.z = THREE.MathUtils.damp(v.barrelRecoilGroup.position.z, 0, 10, dt);
 
+      const seat0Actor = v.seats[0] ? this.actors.find((a) => a.id === v.seats[0] && a.alive) : undefined;
       if (v.type === 'attack_heli') {
         const floorY = groundHeightAt(v.position.x, v.position.z, v.position.y + 0.6, this.arena);
         if (v.destroyed) {
@@ -7593,7 +8538,7 @@ export class FpsEngine {
           }
           v.rotorRpm = Math.max(0, v.rotorRpm - dt * 0.45);
         } else {
-          if (!v.seats.includes(this.player?.id)) {
+          if (!seat0Actor) {
             // Spool down & gently auto-rotate if pilot bailed out mid-air
             v.rotorRpm = Math.max(0, v.rotorRpm - dt * 0.14);
             if (v.position.y > floorY + 0.12) {
@@ -7621,7 +8566,7 @@ export class FpsEngine {
           this.respawnVehicle(v);
         }
       } else {
-        if (v.type !== 'attack_heli' && v.seats[0] !== this.player?.id && Math.abs(v.speed) > 0.05) {
+        if (v.type !== 'attack_heli' && !seat0Actor && Math.abs(v.speed) > 0.05) {
           v.speed = THREE.MathUtils.damp(v.speed, 0, 4, dt);
         }
         if (emitVehSmoke && v.health < v.maxHealth * 0.55) {
@@ -7874,9 +8819,11 @@ export class FpsEngine {
               hitPoint.copy(closestPt);
               hitHead = closestPt.y > actor.position.y + 1.48;
             }
-          } else if (!b.whizzed && dSq < 4.8) {
+          } else if (!b.whizzed && dSq < 5.8) {
             b.whizzed = true;
-            soundEngine.playBulletWhiz();
+            const whizIntensity = THREE.MathUtils.clamp(1 - Math.sqrt(dSq) / 2.5, 0.3, 1.0);
+            soundEngine.playBulletWhiz(whizIntensity);
+            this.suppressionPulse = Math.min(1.0, this.suppressionPulse + whizIntensity * 0.46);
           }
         } else if (actor.rig) {
           enemyMeshes.push(...actor.rig.hitMeshes);
@@ -7924,14 +8871,38 @@ export class FpsEngine {
       if (hitVehicle) {
         const attacker = this.actors.find((a) => a.id === b.attackerId);
         if (b.damage > 0) {
-          const destroyed = this.damageVehicle(hitVehicle, Math.round(b.damage * 0.85), attacker);
-          if (attacker?.isPlayer) {
-            this.hitmarkerType = destroyed ? 'kill' : 'body';
-            this.hitmarkerTime = performance.now();
-            soundEngine.playHitmarker(destroyed, destroyed);
+          const isHeavyTank = hitVehicle.type === 'tank' || hitVehicle.type === 'heavy_tank';
+          const isApc = hitVehicle.type === 'apc';
+          let armorMult = 0.85;
+          if (b.caliberClass === 'light') {
+            armorMult = isHeavyTank ? 0 : isApc ? 0.04 : 0.34;
+          } else if (b.caliberClass === 'medium') {
+            armorMult = isHeavyTank ? 0.05 : isApc ? 0.25 : 0.62;
+          } else if (b.caliberClass === 'heavy') {
+            armorMult = isHeavyTank ? 0.22 : isApc ? 0.55 : 0.92;
+          } else {
+            armorMult = isHeavyTank ? 0.68 : isApc ? 0.95 : 1.15;
+          }
+          const armorDmg =
+            armorMult <= 0
+              ? 0
+              : Math.max(armorMult < 0.1 ? (Math.random() < 0.28 ? 1 : 0) : 1, Math.round(b.damage * armorMult));
+
+          if (armorDmg > 0) {
+            const destroyed = this.damageVehicle(hitVehicle, armorDmg, attacker);
+            if (attacker?.isPlayer) {
+              this.hitmarkerType = destroyed ? 'kill' : 'body';
+              this.hitmarkerTime = performance.now();
+              soundEngine.playHitmarker(destroyed, destroyed);
+            }
+          } else if (attacker?.isPlayer) {
+            const distToP = hitPoint.distanceTo(this.player.position);
+            if (distToP < 48) {
+              soundEngine.playRicochet(THREE.MathUtils.clamp(1 - distToP / 48, 0.15, 0.55));
+            }
           }
         }
-        this.spawnSparks(hitPoint, 0xfbbf24, 5);
+        this.spawnSparks(hitPoint, 0xfbbf24, b.caliberClass === 'light' ? 3 : 6);
         if (b.splashRadius) {
           this.triggerExplosion(hitPoint, b.splashRadius, b.damage * 0.85, attacker, b.weaponShort);
         }
@@ -7944,9 +8915,19 @@ export class FpsEngine {
         if (b.damage > 0) {
           let dmg = b.damage;
           if (hitHead) dmg = Math.round(dmg * b.headshotMult);
-          if (b.traveled > b.maxRange * 0.55) {
-            const t = (b.traveled - b.maxRange * 0.55) / (b.maxRange * 0.45);
-            dmg = Math.max(6, Math.round(dmg * (1 - 0.35 * t)));
+          const falloffStart = b.caliberClass === 'light' ? 0.38 : 0.55;
+          const falloffLoss = b.caliberClass === 'light' ? 0.58 : 0.35;
+          if (b.traveled > b.maxRange * falloffStart) {
+            const t = THREE.MathUtils.clamp(
+              (b.traveled - b.maxRange * falloffStart) / (b.maxRange * (1 - falloffStart)),
+              0,
+              1
+            );
+            dmg = Math.max(b.caliberClass === 'light' ? 3 : 6, Math.round(dmg * (1 - falloffLoss * t)));
+          }
+          if (b.caliberClass === 'light' && !hitHead) {
+            // Tactical ballistic plate reduces pistol/SMG torso lethality vs rifle rounds
+            dmg = Math.max(3, Math.round(dmg * 0.86));
           }
           if (hitActor.isPlayer && !hitHead) {
             dmg = Math.round(dmg * 0.85);
@@ -7966,7 +8947,15 @@ export class FpsEngine {
             soundEngine.playHitmarker(hitHead || killed, killed);
           }
         }
-        this.spawnSparks(hitPoint, 0xef4444, 5);
+        this.spawnSmokePuff(
+          hitPoint.clone(),
+          new THREE.Vector3((Math.random() - 0.5) * 0.7, 0.4, (Math.random() - 0.5) * 0.7),
+          0.32,
+          0.12,
+          0.42,
+          hitActor.isZombie ? 0x3f6212 : 0x7f1d1d
+        );
+        this.spawnSparks(hitPoint, hitActor.isZombie ? 0x84cc16 : 0xb91c1c, 3);
         this.removeBulletAt(i);
         continue;
       }
@@ -8013,22 +9002,29 @@ export class FpsEngine {
         } else if (b.splashRadius) {
           this.triggerExplosion(worldHits[0].point, b.splashRadius, b.damage * 0.85, attacker, b.weaponShort);
         } else {
-          this.spawnSparks(worldHits[0].point, 0xfbbf24, 4);
-          this.spawnSmokePuff(
-            worldHits[0].point,
-            new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.7, (Math.random() - 0.5) * 0.5),
-            0.42,
-            0.14,
-            0.45
-          );
-          this.spawnBulletHoleDecal(worldHits[0], holeScale);
-          if (this.debrisChunks.length < 48 && Math.random() < 0.45) {
-            this.spawnDebrisChunks(worldHits[0].point, 'concrete', 1);
+          const hitMat = (hitObj as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+          const isMetallic = Boolean(hitMat && typeof hitMat.metalness === 'number' && hitMat.metalness >= 0.55);
+          if (isMetallic) {
+            this.spawnSparks(worldHits[0].point, 0xfff1b8, 9);
+          } else {
+            this.spawnSparks(worldHits[0].point, 0xfbbf24, 3);
+            this.spawnSmokePuff(
+              worldHits[0].point,
+              new THREE.Vector3((Math.random() - 0.5) * 0.5, 0.75, (Math.random() - 0.5) * 0.5),
+              0.46,
+              0.16,
+              0.52,
+              this.arena.mapId === 'outpost' ? 0xc2a37a : 0x94a3b8
+            );
           }
-          if (worldHits[0].face && Math.random() < 0.28) {
+          this.spawnBulletHoleDecal(worldHits[0], holeScale);
+          if (!isMetallic && this.debrisChunks.length < 48 && Math.random() < 0.45) {
+            this.spawnDebrisChunks(worldHits[0].point, this.arena.mapId === 'outpost' ? 'sandstone' : 'concrete', 1);
+          }
+          if (worldHits[0].face && Math.random() < (isMetallic ? 0.65 : 0.25)) {
             const distToP = worldHits[0].point.distanceTo(this.player.position);
-            if (distToP < 36) {
-              soundEngine.playRicochet(THREE.MathUtils.clamp(1 - distToP / 36, 0.08, 0.45));
+            if (distToP < 42) {
+              soundEngine.playRicochet(THREE.MathUtils.clamp((1 - distToP / 42) * (isMetallic ? 1.25 : 0.8), 0.1, 0.65));
             }
           }
         }
@@ -8284,15 +9280,27 @@ export class FpsEngine {
       if (ex.life <= 0) {
         this.scene.remove(ex.fireball);
         this.scene.remove(ex.ring);
+        this.scene.remove(ex.glowSprite);
         (ex.fireball.material as THREE.Material).dispose();
         (ex.ring.material as THREE.Material).dispose();
+        (ex.glowSprite.material as THREE.Material).dispose();
         this.explosions.splice(i, 1);
       } else {
         const p = 1 - ex.life / ex.maxLife;
-        ex.fireball.scale.setScalar(0.35 + p * ex.radius * 0.58);
-        (ex.fireball.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.88;
-        ex.ring.scale.setScalar(0.5 + p * ex.radius * 1.15);
+        ex.fireball.scale.setScalar(0.38 + p * ex.radius * 0.64);
+        const fbMat = ex.fireball.material as THREE.MeshBasicMaterial;
+        fbMat.opacity = (1 - p) * 0.92;
+        if (p < 0.25) {
+          fbMat.color.setHex(0xfff3d6);
+        } else if (p < 0.6) {
+          fbMat.color.setHex(0xff7b1c);
+        } else {
+          fbMat.color.setHex(0x6b2714);
+        }
+        ex.ring.scale.setScalar(0.5 + p * ex.radius * 1.2);
         (ex.ring.material as THREE.MeshBasicMaterial).opacity = (1 - p) * 0.72;
+        ex.glowSprite.scale.setScalar(ex.radius * (1.2 + p * 0.9));
+        (ex.glowSprite.material as THREE.SpriteMaterial).opacity = Math.max(0, (1 - p * 1.45) * 0.95);
       }
     }
 
@@ -8337,6 +9345,18 @@ export class FpsEngine {
       } else {
         sh.vel.y -= 14 * dt;
         sh.mesh.position.addScaledVector(sh.vel, dt);
+        const fy = groundHeightAt(sh.mesh.position.x, sh.mesh.position.z, sh.mesh.position.y + 0.15, this.arena);
+        if (sh.mesh.position.y < fy + 0.025) {
+          sh.mesh.position.y = fy + 0.025;
+          if (!sh.bounced && Math.abs(sh.vel.y) > 0.9) {
+            sh.bounced = true;
+            soundEngine.playShellClink();
+          }
+          sh.vel.y = Math.abs(sh.vel.y) * 0.36;
+          sh.vel.x *= 0.58;
+          sh.vel.z *= 0.58;
+          sh.rotVel.multiplyScalar(0.5);
+        }
         sh.mesh.rotation.x += sh.rotVel.x * dt;
         sh.mesh.rotation.y += sh.rotVel.y * dt;
         sh.mesh.rotation.z += sh.rotVel.z * dt;
@@ -8387,6 +9407,9 @@ export class FpsEngine {
     const now = performance.now();
     const dt = Math.min(0.05, (now - this.lastTime) / 1000);
     this.lastTime = now;
+    if (this.arena?.skyUniforms) {
+      this.arena.skyUniforms.uTime.value += dt;
+    }
 
     if (this.phase === 'lobby' || this.phase === 'ended') {
       if (this.lobbyCameraMode === 'orbit') {
@@ -8475,9 +9498,9 @@ export class FpsEngine {
           this.arena.oceanTextures.bumpMap.offset.copy(this.arena.oceanTextures.map.offset);
         }
 
-        // Keep shadow frustum centered around player (and tracking altitude in helicopters)
-        const qx = Math.round(this.player.position.x / 4) * 4;
-        const qz = Math.round(this.player.position.z / 4) * 4;
+        // Keep shadow frustum tightly quantized & centered around player for crisp shadows
+        const qx = Math.round(this.player.position.x / 2) * 2;
+        const qz = Math.round(this.player.position.z / 2) * 2;
         const followY = Math.max(0, this.player.position.y * 0.55);
         this.sunLight.target.position.set(qx, 0, qz);
         this.sunLight.position.set(
@@ -8486,6 +9509,7 @@ export class FpsEngine {
           qz + this.sunBaseOffset.z
         );
         this.sunLight.target.updateMatrixWorld();
+        this.updateAmbientDust(dt);
 
         if (this.config.mode === 'multiplayer') {
           this.netSendAccum += dt;
@@ -8534,7 +9558,32 @@ export class FpsEngine {
       this.lastKillBonusLabel = null;
     }
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.explosionTrauma > 0) {
+      this.explosionTrauma = Math.max(0, this.explosionTrauma - dt * 1.15);
+    }
+    if (this.suppressionPulse > 0) {
+      this.suppressionPulse = Math.max(0, this.suppressionPulse - dt * 1.85);
+    }
+    if (this.lensPass) {
+      const targetVig = this.phase === 'playing' ? (this.isAds ? 0.34 : 0.2) : 0.14;
+      this.lensPass.uniforms.uVignette.value = THREE.MathUtils.damp(
+        this.lensPass.uniforms.uVignette.value,
+        targetVig,
+        10,
+        dt
+      );
+      this.lensPass.uniforms.uTrauma.value = Math.min(
+        1.0,
+        this.explosionTrauma + this.damageFlash * 0.65
+      );
+      this.lensPass.uniforms.uSuppression.value = this.suppressionPulse;
+    }
+
+    if (this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
 
     this.hudEmitAccum += dt;
     if (this.hudEmitAccum >= 0.05) {
@@ -9054,7 +10103,10 @@ export class FpsEngine {
     this.concreteDebrisMat.dispose();
     this.sandstoneDebrisMat.dispose();
     this.steelDebrisMat.dispose();
+    this.ambientDustGeo?.dispose();
+    this.ambientDustMat?.dispose();
 
+    this.composer?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

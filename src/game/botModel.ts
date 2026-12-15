@@ -92,24 +92,39 @@ export function buildCombatantRig(
   const trimColor = isFfa ? 0xf59e0b : isBlue ? 0x3b82f6 : 0xef4444;
   const bduColor = isFfa ? 0x242220 : isBlue ? 0x1f2937 : 0x262124;
 
-  const armorMat = new THREE.MeshStandardMaterial({ color: armorColor, metalness: 0.35, roughness: 0.48 });
-  const suitMat = new THREE.MeshStandardMaterial({ color: bduColor, metalness: 0.08, roughness: 0.84 });
+  const armorMat = new THREE.MeshStandardMaterial({ color: armorColor, metalness: 0.38, roughness: 0.44 });
+  const suitMat = new THREE.MeshPhysicalMaterial({
+    color: bduColor,
+    metalness: 0.06,
+    roughness: 0.84,
+    sheen: 0.32,
+    sheenRoughness: 0.78,
+    sheenColor: new THREE.Color(0x475569),
+  });
   const pouchMat = new THREE.MeshStandardMaterial({ color: 0x171c23, metalness: 0.12, roughness: 0.78 });
   const trimMat = new THREE.MeshStandardMaterial({
     color: trimColor,
     metalness: 0.55,
     roughness: 0.3,
     emissive: trimColor,
-    emissiveIntensity: 0.45,
+    emissiveIntensity: 0.55,
   });
-  const visorMat = new THREE.MeshStandardMaterial({
+  const visorMat = new THREE.MeshPhysicalMaterial({
     color: isFfa ? 0xfbbf24 : isBlue ? 0x38bdf8 : 0xf97316,
-    metalness: 0.92,
-    roughness: 0.1,
+    metalness: 0.88,
+    roughness: 0.06,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.05,
+    reflectivity: 0.96,
     emissive: isFfa ? 0xd97706 : isBlue ? 0x0284c7 : 0xea580c,
-    emissiveIntensity: 0.75,
+    emissiveIntensity: 0.85,
   });
-  const gunMat = new THREE.MeshStandardMaterial({ color: 0x1b222c, metalness: 0.85, roughness: 0.28 });
+  const gunMat = new THREE.MeshPhysicalMaterial({
+    color: 0x1b222c,
+    metalness: 0.86,
+    roughness: 0.26,
+    anisotropy: 0.55,
+  });
 
   const tagHitbox = (obj: THREE.Object3D, hitbox: 'head' | 'body') => {
     obj.userData.combatantId = combatantId;
@@ -348,16 +363,28 @@ export function buildZombieRig(zombieId: string, variant: ZombieVariant): Combat
   const armorColor = isBrute ? 0x2a343d : 0x23292f;
   const glowColor = isBrute ? 0x22c55e : isRunner ? 0xef4444 : 0xa3e635;
 
-  const skinMat = new THREE.MeshStandardMaterial({ color: skinColor, metalness: 0.04, roughness: 0.86 });
-  const ragMat = new THREE.MeshStandardMaterial({ color: ragColor, metalness: 0.06, roughness: 0.92 });
-  const plateMat = new THREE.MeshStandardMaterial({ color: armorColor, metalness: 0.58, roughness: 0.42 });
-  const bloodMat = new THREE.MeshStandardMaterial({ color: 0x6b1414, metalness: 0.14, roughness: 0.38 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: skinColor, metalness: 0.04, roughness: 0.84 });
+  const ragMat = new THREE.MeshPhysicalMaterial({
+    color: ragColor,
+    metalness: 0.04,
+    roughness: 0.92,
+    sheen: 0.22,
+    sheenRoughness: 0.85,
+  });
+  const plateMat = new THREE.MeshStandardMaterial({ color: armorColor, metalness: 0.6, roughness: 0.4 });
+  const bloodMat = new THREE.MeshPhysicalMaterial({
+    color: 0x6b1414,
+    metalness: 0.1,
+    roughness: 0.26,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.14,
+  });
   const eyeMat = new THREE.MeshStandardMaterial({
     color: glowColor,
     emissive: glowColor,
-    emissiveIntensity: 1.65,
+    emissiveIntensity: 1.9,
     metalness: 0.2,
-    roughness: 0.2,
+    roughness: 0.16,
   });
 
   const tagHitbox = (obj: THREE.Object3D, hitbox: 'head' | 'body') => {

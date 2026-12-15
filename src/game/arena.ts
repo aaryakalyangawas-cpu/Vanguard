@@ -282,6 +282,7 @@ export interface ArenaData {
   halfSize: number;
   infantryOnly?: boolean;
   oceanTextures?: { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture };
+  skyUniforms?: { uTime: { value: number }; uNightBlend: { value: number } };
   disposables: {
     geometries: THREE.BufferGeometry[];
     materials: THREE.Material[];
@@ -321,22 +322,30 @@ function buildSkyDome(
   sunWarmth: [number, number, number],
   cloudOpacity: number,
   geometries: THREE.BufferGeometry[],
-  materials: THREE.Material[]
+  materials: THREE.Material[],
+  uniformRef?: { current: { uTime: { value: number }; uNightBlend: { value: number } } | null }
 ): THREE.Mesh {
   const geo = new THREE.SphereGeometry(4800, 32, 20);
   geometries.push(geo);
 
+  const uniforms = {
+    topColor: { value: new THREE.Color(topHex) },
+    midColor: { value: new THREE.Color(midHex) },
+    horizonColor: { value: new THREE.Color(horizonHex) },
+    sunDir: { value: new THREE.Vector3(...sunPos).normalize() },
+    sunGlow: { value: new THREE.Vector3(...sunWarmth) },
+    cloudOpacity: { value: cloudOpacity },
+    uTime: { value: 0 },
+    uNightBlend: { value: 0 },
+  };
+  if (uniformRef) {
+    uniformRef.current = { uTime: uniforms.uTime, uNightBlend: uniforms.uNightBlend };
+  }
+
   const mat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
-    uniforms: {
-      topColor: { value: new THREE.Color(topHex) },
-      midColor: { value: new THREE.Color(midHex) },
-      horizonColor: { value: new THREE.Color(horizonHex) },
-      sunDir: { value: new THREE.Vector3(...sunPos).normalize() },
-      sunGlow: { value: new THREE.Vector3(...sunWarmth) },
-      cloudOpacity: { value: cloudOpacity },
-    },
+    uniforms,
     vertexShader: `
       varying vec3 vWorldPos;
       void main() {
@@ -352,6 +361,8 @@ function buildSkyDome(
       uniform vec3 sunDir;
       uniform vec3 sunGlow;
       uniform float cloudOpacity;
+      uniform float uTime;
+      uniform float uNightBlend;
       varying vec3 vWorldPos;
 
       float hash21(vec2 p) {
@@ -385,20 +396,46 @@ function buildSkyDome(
       void main() {
         vec3 dir = normalize(vWorldPos);
         float h = clamp(dir.y, 0.0, 1.0);
-        vec3 col = mix(horizonColor, midColor, smoothstep(0.0, 0.24, h));
-        col = mix(col, topColor, smoothstep(0.22, 0.78, h));
 
-        if (cloudOpacity > 0.01 && dir.y > 0.03) {
-          vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.45;
+        vec3 tCol = mix(topColor, vec3(0.03, 0.06, 0.09), uNightBlend);
+        vec3 mCol = mix(midColor, vec3(0.05, 0.1, 0.14), uNightBlend);
+        vec3 hCol = mix(horizonColor, vec3(0.08, 0.14, 0.18), uNightBlend);
+
+        vec3 col = mix(hCol, mCol, smoothstep(0.0, 0.24, h));
+        col = mix(col, tCol, smoothstep(0.22, 0.78, h));
+
+        // Atmospheric horizon scattering band
+        float horizonHaze = pow(1.0 - h, 5.5) * 0.26;
+        col += hCol * horizonHaze;
+
+        // Subtle crisp stars at night or outbreak mode
+        float nightVis = max(uNightBlend, 1.0 - smoothstep(0.0, 0.15, cloudOpacity));
+        if (nightVis > 0.25 && dir.y > 0.08) {
+          vec2 starUv = floor(dir.xz / (dir.y + 0.35) * 95.0);
+          float s = hash21(starUv);
+          if (s > 0.992) {
+            float twinkle = 0.65 + 0.35 * sin(uTime * 2.2 + s * 120.0);
+            col += vec3(0.75, 0.88, 1.0) * twinkle * smoothstep(0.08, 0.35, dir.y) * nightVis * 0.65;
+          }
+        }
+
+        // Animated drifting multi-octave clouds
+        float effClouds = max(cloudOpacity, uNightBlend * 0.38);
+        if (effClouds > 0.01 && dir.y > 0.025) {
+          vec2 drift = vec2(uTime * 0.0085, uTime * 0.0032);
+          vec2 cloudUv = dir.xz / (dir.y + 0.18) * 1.45 + drift;
           float c = fbm(cloudUv + vec2(1.7, 3.2));
-          float wisp = smoothstep(0.46, 0.78, c) * smoothstep(0.03, 0.25, dir.y) * cloudOpacity;
-          vec3 cloudCol = mix(horizonColor * 1.15, vec3(0.95, 0.9, 0.85), 0.35 + max(dot(dir, sunDir), 0.0) * 0.45);
-          col = mix(col, cloudCol, wisp);
+          float detail = noise2d(cloudUv * 3.1 - drift * 1.5) * 0.22;
+          float wisp = smoothstep(0.45, 0.78, c + detail * 0.45) * smoothstep(0.025, 0.24, dir.y) * effClouds;
+          vec3 cloudLit = mix(hCol * 1.15, vec3(0.96, 0.92, 0.87), 0.35 + max(dot(dir, sunDir), 0.0) * 0.45);
+          cloudLit = mix(cloudLit, vec3(0.14, 0.22, 0.26), uNightBlend * 0.78);
+          col = mix(col, cloudLit, wisp);
         }
 
         float sunAmt = max(dot(dir, sunDir), 0.0);
-        col += sunGlow * pow(sunAmt, 20.0) * 0.45;
-        col += vec3(1.0, 0.94, 0.85) * pow(sunAmt, 220.0) * 0.95;
+        vec3 sGlow = mix(sunGlow, vec3(0.42, 0.62, 0.78), uNightBlend);
+        col += sGlow * pow(sunAmt, 16.0) * (0.48 - uNightBlend * 0.22);
+        col += vec3(1.0, 0.95, 0.86) * pow(sunAmt, 240.0) * (1.05 - uNightBlend * 0.45);
         gl_FragColor = vec4(col, 1.0);
       }
     `,
@@ -427,6 +464,9 @@ export function createTacticalArena(
   const geometries: THREE.BufferGeometry[] = [];
   const materials: THREE.Material[] = [];
   const textures: THREE.Texture[] = [];
+  const skyUniformRef: { current: { uTime: { value: number }; uNightBlend: { value: number } } | null } = {
+    current: null,
+  };
 
   const crackTexSet = createWallCrackTextures();
   textures.push(crackTexSet.stage1, crackTexSet.stage2, crackTexSet.hazardStripe);
@@ -647,13 +687,38 @@ export function createTacticalArena(
       roughness: 0.15,
     })
   );
-  const glassMat = trackMat(
+  const tailLampMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x0f172a,
-      roughness: 0.12,
-      metalness: 0.9,
+      color: 0xfca5a5,
+      emissive: 0xef4444,
+      emissiveIntensity: 1.25,
+      roughness: 0.22,
+    })
+  );
+  const headlightBeamMat = trackMat(
+    new THREE.MeshBasicMaterial({
+      color: 0xfef3c7,
       transparent: true,
-      opacity: 0.72,
+      opacity: 0.085,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    })
+  );
+  const headlightBeamGeo = trackGeo(new THREE.ConeGeometry(1.1, 6.8, 10, 1, true));
+  headlightBeamGeo.translate(0, -3.4, 0);
+  headlightBeamGeo.rotateX(Math.PI / 2);
+  const glassMat = trackMat(
+    new THREE.MeshPhysicalMaterial({
+      color: 0x0f172a,
+      roughness: 0.06,
+      metalness: 0.14,
+      ior: 1.52,
+      reflectivity: 0.96,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+      transparent: true,
+      opacity: 0.62,
     })
   );
   const vehicleArmorTex = createVehicleArmorTextures(maxAnisotropy);
@@ -1552,13 +1617,15 @@ export function createTacticalArena(
     const baseColor =
       teamHint === 'blue' ? 0x2c4a70 : teamHint === 'red' ? 0x6b2c2a : 0x4b533b;
     const bodyMat = trackMat(
-      new THREE.MeshStandardMaterial({
+      new THREE.MeshPhysicalMaterial({
         color: baseColor,
         bumpMap: vehicleArmorTex.bumpMap,
-        bumpScale: 0.032,
+        bumpScale: 0.034,
         roughnessMap: vehicleArmorTex.roughnessMap,
-        roughness: 0.62,
-        metalness: 0.46,
+        roughness: 0.56,
+        metalness: 0.48,
+        clearcoat: 0.28,
+        clearcoatRoughness: 0.42,
       })
     );
     const hitMeshes: THREE.Object3D[] = [];
@@ -1872,9 +1939,12 @@ export function createTacticalArena(
       for (const hx of [-0.9, 0.9]) {
         const hl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.26, 0.15, 0.08)), headlightMat);
         hl.position.set(hx, 1.18, -3.02);
-        const tl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.14, 0.08)), accentRedMat);
+        const beam = new THREE.Mesh(headlightBeamGeo, headlightBeamMat);
+        beam.position.set(hx, 1.16, -3.06);
+        beam.rotation.x = 0.09;
+        const tl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.14, 0.08)), tailLampMat);
         tl.position.set(hx, 1.18, 2.98);
-        chassisGroup.add(hl, tl);
+        chassisGroup.add(hl, beam, tl);
       }
 
       // 8 heavy combat tires + axle struts
@@ -2012,9 +2082,13 @@ export function createTacticalArena(
       for (const hx of [-0.65, 0.65]) {
         const hl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.14, 0.08)), headlightMat);
         hl.position.set(hx, 0.88, -1.98);
-        const tl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.22, 0.14, 0.08)), accentRedMat);
+        const beam = new THREE.Mesh(headlightBeamGeo, headlightBeamMat);
+        beam.position.set(hx, 0.86, -2.02);
+        beam.scale.set(0.75, 0.75, 0.82);
+        beam.rotation.x = 0.08;
+        const tl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.22, 0.14, 0.08)), tailLampMat);
         tl.position.set(hx, 0.82, 1.92);
-        chassisGroup.add(hl, tl);
+        chassisGroup.add(hl, beam, tl);
       }
 
       if (!isBuggy) {
@@ -2191,7 +2265,13 @@ export function createTacticalArena(
     for (const hx of [-1.0, 1.0]) {
       const hl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.28, 0.15, 0.08)), headlightMat);
       hl.position.set(hx, 1.1, -hullL * 0.53);
-      chassisGroup.add(hl);
+      const beam = new THREE.Mesh(headlightBeamGeo, headlightBeamMat);
+      beam.position.set(hx, 1.08, -hullL * 0.54);
+      beam.scale.set(0.88, 0.88, 0.9);
+      beam.rotation.x = 0.1;
+      const tl = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.24, 0.12, 0.08)), tailLampMat);
+      tl.position.set(hx * 0.86, 1.15, hullL * 0.505);
+      chassisGroup.add(hl, beam, tl);
     }
 
     turretGroup.position.set(0, 1.5, 0.15);
@@ -2330,7 +2410,7 @@ export function createTacticalArena(
     };
 
     rootGroup.add(
-      buildSkyDome(0x0b1322, 0x1b283b, 0x473832, atmosphere.sunPos, [1.0, 0.72, 0.42], 0.48, geometries, materials)
+      buildSkyDome(0x0b1322, 0x1b283b, 0x473832, atmosphere.sunPos, [1.0, 0.72, 0.42], 0.48, geometries, materials, skyUniformRef)
     );
 
     const floorTexSet = createArenaFloorTextures(maxAnisotropy);
@@ -2624,6 +2704,7 @@ export function createTacticalArena(
       mountedMgs,
       vehicles,
       halfSize,
+      skyUniforms: skyUniformRef.current || undefined,
       disposables: { geometries, materials, textures },
     };
   }
@@ -2651,7 +2732,7 @@ export function createTacticalArena(
     };
 
     rootGroup.add(
-      buildSkyDome(0x2563eb, 0x7dd3fc, 0xe8cfa8, atmosphere.sunPos, [1.0, 0.85, 0.58], 0.36, geometries, materials)
+      buildSkyDome(0x2563eb, 0x7dd3fc, 0xe8cfa8, atmosphere.sunPos, [1.0, 0.85, 0.58], 0.36, geometries, materials, skyUniformRef)
     );
 
     const desertFloor = createDesertFloorTextures(maxAnisotropy);
@@ -2858,6 +2939,7 @@ export function createTacticalArena(
       mountedMgs,
       vehicles,
       halfSize,
+      skyUniforms: skyUniformRef.current || undefined,
       disposables: { geometries, materials, textures },
     };
   }
@@ -2885,7 +2967,7 @@ export function createTacticalArena(
     };
 
     rootGroup.add(
-      buildSkyDome(0x0284c7, 0x38bdf8, 0xbae6fd, atmosphere.sunPos, [1.0, 0.9, 0.65], 0.44, geometries, materials)
+      buildSkyDome(0x0284c7, 0x38bdf8, 0xbae6fd, atmosphere.sunPos, [1.0, 0.9, 0.65], 0.44, geometries, materials, skyUniformRef)
     );
 
     const islandTurf = createIslandFloorTextures(maxAnisotropy);
@@ -2894,31 +2976,38 @@ export function createTacticalArena(
     islandTurf.roughnessMap.repeat.set(180, 180);
     const oceanTex = createOceanTextures(maxAnisotropy);
     const concrete = createConcreteWallTextures(maxAnisotropy);
+    const rockTex = createSandstoneTextures(maxAnisotropy);
     const oliveContainer = createContainerTextures('#47573e', '#f59e0b', maxAnisotropy);
     const rustContainer = createContainerTextures('#7c3d32', '#e2e8f0', maxAnisotropy);
     textures.push(
       islandTurf.map, islandTurf.bumpMap, islandTurf.roughnessMap,
       oceanTex.map, oceanTex.bumpMap,
       concrete.map, concrete.bumpMap,
+      rockTex.map, rockTex.bumpMap,
       oliveContainer.map, oliveContainer.bumpMap,
       rustContainer.map, rustContainer.bumpMap
     );
 
     const oceanMat = trackMat(
-      new THREE.MeshStandardMaterial({
-        map: oceanTex.map, bumpMap: oceanTex.bumpMap, bumpScale: 0.08,
-        roughness: 0.22, metalness: 0.35,
+      new THREE.MeshPhysicalMaterial({
+        map: oceanTex.map,
+        bumpMap: oceanTex.bumpMap,
+        bumpScale: 0.14,
+        roughness: 0.16,
+        metalness: 0.22,
+        clearcoat: 0.92,
+        clearcoatRoughness: 0.12,
       })
     );
     const shallowSurfMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x2dd4bf, roughness: 0.28, metalness: 0.15, transparent: true, opacity: 0.85 })
+      new THREE.MeshStandardMaterial({ color: 0x2dd4bf, roughness: 0.24, metalness: 0.14, transparent: true, opacity: 0.84 })
     );
     const beachSandMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0xdcc38e, roughness: 0.94, metalness: 0.02 })
+      new THREE.MeshStandardMaterial({ color: 0xdcc38e, bumpMap: islandTurf.bumpMap, bumpScale: 0.035, roughness: 0.94, metalness: 0.02 })
     );
     const turfMat = trackMat(
       new THREE.MeshStandardMaterial({
-        map: islandTurf.map, bumpMap: islandTurf.bumpMap, bumpScale: 0.07,
+        map: islandTurf.map, bumpMap: islandTurf.bumpMap, bumpScale: 0.08,
         roughnessMap: islandTurf.roughnessMap, roughness: 0.92, metalness: 0.03,
       })
     );
@@ -2937,7 +3026,7 @@ export function createTacticalArena(
       new THREE.MeshStandardMaterial({ map: concrete.map, bumpMap: concrete.bumpMap, bumpScale: 0.04, roughness: 0.8, metalness: 0.1 })
     );
     const volcanicRockMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x4b4e54, roughness: 0.92, metalness: 0.06 })
+      new THREE.MeshStandardMaterial({ color: 0x4b4e54, bumpMap: rockTex.bumpMap, bumpScale: 0.12, roughness: 0.92, metalness: 0.06 })
     );
     const cargoMatA = trackMat(
       new THREE.MeshStandardMaterial({ map: oliveContainer.map, bumpMap: oliveContainer.bumpMap, bumpScale: 0.05, roughness: 0.56, metalness: 0.45 })
@@ -2946,10 +3035,13 @@ export function createTacticalArena(
       new THREE.MeshStandardMaterial({ map: rustContainer.map, bumpMap: rustContainer.bumpMap, bumpScale: 0.05, roughness: 0.58, metalness: 0.45 })
     );
     const palmTrunkMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x6e4f34, roughness: 0.92, metalness: 0.02 })
+      new THREE.MeshStandardMaterial({ color: 0x6e4f34, bumpMap: rockTex.bumpMap, bumpScale: 0.05, roughness: 0.92, metalness: 0.02 })
     );
     const palmLeafMat = trackMat(
-      new THREE.MeshStandardMaterial({ color: 0x2f6b2f, roughness: 0.72, metalness: 0.04, side: THREE.DoubleSide })
+      new THREE.MeshStandardMaterial({ color: 0x2f6b2f, roughness: 0.68, metalness: 0.04, side: THREE.DoubleSide })
+    );
+    const coconutMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x4d331f, roughness: 0.85, metalness: 0.03 })
     );
 
     // Endless surrounding Pacific Ocean
@@ -3007,7 +3099,7 @@ export function createTacticalArena(
     addHelipad('island-helipad-blue', 'blue', -188, 0, 816);
     addHelipad('island-helipad-red', 'red', 188, 0, -816);
 
-    // Coastal Volcanic Boulder Clusters
+    // Coastal Volcanic Boulder Clusters (multi-rock craggy formations)
     const boulderGeo = trackGeo(new THREE.DodecahedronGeometry(2.8, 0));
     for (const [rx, rz, rs] of [
       [-860, -830, 1.8], [860, -830, 2.0], [-860, 830, 1.9], [860, 830, 1.7],
@@ -3023,6 +3115,16 @@ export function createTacticalArena(
       rock.receiveShadow = true;
       rootGroup.add(rock);
       staticRayMeshes.push(rock);
+
+      const subRock = new THREE.Mesh(boulderGeo, volcanicRockMat);
+      subRock.position.set(rx + rs * 1.55, rs * 0.68, rz - rs * 0.85);
+      subRock.scale.set(rs * 0.76, rs * 0.58, rs * 0.84);
+      subRock.rotation.set(rz * 0.12, rx * 0.15, -0.3);
+      subRock.castShadow = true;
+      subRock.receiveShadow = true;
+      rootGroup.add(subRock);
+      staticRayMeshes.push(subRock);
+
       colliders.push({
         minX: rx - rs * 2.5, maxX: rx + rs * 2.5,
         minY: 0, maxY: rs * 2.4,
@@ -3086,7 +3188,7 @@ export function createTacticalArena(
     addBox(0, 1.5, -780, 26, 3.0, 3.4, bunkerConcreteMat);
     addBox(0, 3.08, -780, 26.2, 0.16, 3.45, accentRedMat, false, false);
 
-    // Tropical Palm Trees across beaches and jungle flanks
+    // Tropical Palm Trees across beaches and jungle flanks (segmented curved trunks + arched fronds + coconuts)
     const palmCoords: Array<[number, number]> = [
       [-290, -290], [-420, -180], [-580, -280], [-720, -480], [-780, -160], [-790, 190],
       [290, -290], [420, -180], [580, -280], [720, -480], [780, -160], [790, 190],
@@ -3097,26 +3199,47 @@ export function createTacticalArena(
       [-310, -52], [310, -52], [-310, 52], [310, 52],
       [-860, -640], [860, -640], [-860, 640], [860, 640],
     ];
-    const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.28, 0.52, 8.4, 7));
-    const frondBladeGeo = trackGeo(new THREE.BoxGeometry(0.85, 0.08, 4.4));
+    const trunkLowGeo = trackGeo(new THREE.CylinderGeometry(0.38, 0.54, 4.4, 7));
+    const trunkTopGeo = trackGeo(new THREE.CylinderGeometry(0.25, 0.38, 4.4, 7));
+    const frondInnerGeo = trackGeo(new THREE.BoxGeometry(0.95, 0.08, 2.4));
+    const frondTipGeo = trackGeo(new THREE.BoxGeometry(0.62, 0.06, 2.4));
+    const coconutGeo = trackGeo(new THREE.SphereGeometry(0.22, 6, 5));
     for (const [px, pz] of palmCoords) {
-      const trunk = new THREE.Mesh(trunkGeo, palmTrunkMat);
-      trunk.position.set(px, 4.1, pz);
-      trunk.rotation.z = ((px % 7) - 3) * 0.015;
-      trunk.castShadow = true;
-      rootGroup.add(trunk);
-      staticRayMeshes.push(trunk);
+      const lean = ((px % 7) - 3) * 0.022;
+      const trunkLow = new THREE.Mesh(trunkLowGeo, palmTrunkMat);
+      trunkLow.position.set(px, 2.2, pz);
+      trunkLow.rotation.z = lean;
+      trunkLow.castShadow = true;
+      rootGroup.add(trunkLow);
+      staticRayMeshes.push(trunkLow);
+
+      const trunkTop = new THREE.Mesh(trunkTopGeo, palmTrunkMat);
+      trunkTop.position.set(px - Math.sin(lean) * 4.2, 6.45, pz);
+      trunkTop.rotation.z = lean * 1.6;
+      trunkTop.castShadow = true;
+      rootGroup.add(trunkTop);
+      staticRayMeshes.push(trunkTop);
 
       const crown = new THREE.Group();
-      crown.position.set(px, 8.25, pz);
-      for (let f = 0; f < 6; f++) {
+      crown.position.set(px - Math.sin(lean * 1.3) * 6.0, 8.5, pz);
+      for (let c = 0; c < 3; c++) {
+        const coco = new THREE.Mesh(coconutGeo, coconutMat);
+        const ca = (c / 3) * Math.PI * 2 + px * 0.1;
+        coco.position.set(Math.cos(ca) * 0.28, -0.22, Math.sin(ca) * 0.28);
+        crown.add(coco);
+      }
+      for (let f = 0; f < 7; f++) {
         const frondPivot = new THREE.Group();
-        frondPivot.rotation.y = (f / 6) * Math.PI * 2 + (px * 0.07);
-        const blade = new THREE.Mesh(frondBladeGeo, palmLeafMat);
-        blade.position.set(0, 0.15, -2.05);
-        blade.rotation.x = -0.34;
-        blade.castShadow = true;
-        frondPivot.add(blade);
+        frondPivot.rotation.y = (f / 7) * Math.PI * 2 + (px * 0.07);
+        const innerBlade = new THREE.Mesh(frondInnerGeo, palmLeafMat);
+        innerBlade.position.set(0, 0.28, -1.15);
+        innerBlade.rotation.x = 0.14;
+        innerBlade.castShadow = true;
+        const tipBlade = new THREE.Mesh(frondTipGeo, palmLeafMat);
+        tipBlade.position.set(0, -0.18, -3.28);
+        tipBlade.rotation.x = -0.48;
+        tipBlade.castShadow = true;
+        frondPivot.add(innerBlade, tipBlade);
         crown.add(frondPivot);
       }
       rootGroup.add(crown);
@@ -3266,6 +3389,7 @@ export function createTacticalArena(
       vehicles,
       halfSize,
       oceanTextures: oceanTex,
+      skyUniforms: skyUniformRef.current || undefined,
       disposables: { geometries, materials, textures },
     };
   }
@@ -3293,7 +3417,7 @@ export function createTacticalArena(
     };
 
     rootGroup.add(
-      buildSkyDome(0x090f1a, 0x162235, 0x28364a, atmosphere.sunPos, [0.9, 0.94, 1.0], 0.35, geometries, materials)
+      buildSkyDome(0x090f1a, 0x162235, 0x28364a, atmosphere.sunPos, [0.9, 0.94, 1.0], 0.35, geometries, materials, skyUniformRef)
     );
 
     const floorTexSet = createArenaFloorTextures(maxAnisotropy);
@@ -3471,6 +3595,7 @@ export function createTacticalArena(
       vehicles: [],
       halfSize,
       infantryOnly: true,
+      skyUniforms: skyUniformRef.current || undefined,
       disposables: { geometries, materials, textures },
     };
   }
@@ -3668,6 +3793,7 @@ export function createTacticalArena(
       vehicles: [],
       halfSize,
       infantryOnly: true,
+      skyUniforms: skyUniformRef.current || undefined,
       disposables: { geometries, materials, textures },
     };
   }
@@ -3695,7 +3821,7 @@ export function createTacticalArena(
     };
 
     rootGroup.add(
-      buildSkyDome(0x0d1b32, 0x263f63, 0x9a644c, atmosphere.sunPos, [1.0, 0.72, 0.44], 0.52, geometries, materials)
+      buildSkyDome(0x0d1b32, 0x263f63, 0x9a644c, atmosphere.sunPos, [1.0, 0.72, 0.44], 0.52, geometries, materials, skyUniformRef)
     );
 
     const floorTexSet = createConcreteWallTextures(maxAnisotropy);
@@ -3848,6 +3974,7 @@ export function createTacticalArena(
       vehicles: [],
       halfSize,
       infantryOnly: true,
+      skyUniforms: skyUniformRef.current || undefined,
       disposables: { geometries, materials, textures },
     };
   }
@@ -3874,7 +4001,7 @@ export function createTacticalArena(
   };
 
   rootGroup.add(
-    buildSkyDome(0x060b14, 0x0e1a2b, 0x172940, atmosphere.sunPos, [0.45, 0.72, 1.0], 0.0, geometries, materials)
+    buildSkyDome(0x060b14, 0x0e1a2b, 0x172940, atmosphere.sunPos, [0.45, 0.72, 1.0], 0.0, geometries, materials, skyUniformRef)
   );
 
   const bunkerFloor = createBunkerFloorTextures(maxAnisotropy);
@@ -4093,7 +4220,8 @@ export function createTacticalArena(
     mountedMgs,
     vehicles,
     halfSize,
-    disposables: { geometries, materials, textures },
+    skyUniforms: skyUniformRef.current || undefined,
+      disposables: { geometries, materials, textures },
   };
 }
 
