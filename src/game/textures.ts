@@ -40,52 +40,18 @@ export function createArenaFloorTextures(maxAnisotropy: number): FloorTextureSet
     bCtx.fillRect(x, y, w, w);
   }
 
-  // Subtle damp/worn specular & oil patina patches
-  for (let i = 0; i < 18; i++) {
+  // Subtle damp/worn specular patches
+  for (let i = 0; i < 16; i++) {
     const px = Math.random() * 512;
     const py = Math.random() * 512;
-    const rad = 26 + Math.random() * 64;
-    const isOil = i % 4 === 0;
-    const rGrad = rCtx.createRadialGradient(px, py, 2, px, py, rad);
-    rGrad.addColorStop(0, isOil ? 'rgba(54,54,54,0.68)' : 'rgba(92,92,92,0.48)');
-    rGrad.addColorStop(1, 'rgba(212,212,212,0)');
-    rCtx.fillStyle = rGrad;
+    const rad = 28 + Math.random() * 65;
+    const grad = rCtx.createRadialGradient(px, py, 2, px, py, rad);
+    grad.addColorStop(0, 'rgba(90,90,90,0.5)');
+    grad.addColorStop(1, 'rgba(212,212,212,0)');
+    rCtx.fillStyle = grad;
     rCtx.beginPath();
     rCtx.arc(px, py, rad, 0, Math.PI * 2);
     rCtx.fill();
-
-    const aGrad = aCtx.createRadialGradient(px, py, 2, px, py, rad);
-    aGrad.addColorStop(0, isOil ? 'rgba(10,12,16,0.28)' : 'rgba(18,22,28,0.16)');
-    aGrad.addColorStop(1, 'rgba(41,48,59,0)');
-    aCtx.fillStyle = aGrad;
-    aCtx.beginPath();
-    aCtx.arc(px, py, rad, 0, Math.PI * 2);
-    aCtx.fill();
-  }
-
-  // Micro hairline asphalt/concrete stress cracks
-  aCtx.strokeStyle = 'rgba(12, 15, 20, 0.56)';
-  bCtx.strokeStyle = 'rgba(28, 28, 28, 0.65)';
-  for (let c = 0; c < 11; c++) {
-    let cx = Math.random() * 512;
-    let cy = Math.random() * 512;
-    let ang = Math.random() * Math.PI * 2;
-    aCtx.lineWidth = 1.1;
-    bCtx.lineWidth = 1.5;
-    aCtx.beginPath();
-    bCtx.beginPath();
-    aCtx.moveTo(cx, cy);
-    bCtx.moveTo(cx, cy);
-    const segs = 5 + Math.floor(Math.random() * 6);
-    for (let s = 0; s < segs; s++) {
-      ang += (Math.random() - 0.5) * 0.75;
-      cx += Math.cos(ang) * (10 + Math.random() * 14);
-      cy += Math.sin(ang) * (10 + Math.random() * 14);
-      aCtx.lineTo(cx, cy);
-      bCtx.lineTo(cx, cy);
-    }
-    aCtx.stroke();
-    bCtx.stroke();
   }
 
   // Concrete slab expansion joints (deep recessed seams)
@@ -182,45 +148,13 @@ export function createConcreteWallTextures(maxAnisotropy: number): {
     }
   }
 
-  // Weathering rain streaks, hairline fractures & grit
-  for (let i = 0; i < 28; i++) {
-    const sx = Math.random() * 512;
-    const sLen = 80 + Math.random() * 240;
-    const sW = 4 + Math.random() * 14;
-    const streakGrad = ctx.createLinearGradient(sx, 0, sx, sLen);
-    streakGrad.addColorStop(0, 'rgba(12, 16, 24, 0.22)');
-    streakGrad.addColorStop(1, 'rgba(12, 16, 24, 0)');
-    ctx.fillStyle = streakGrad;
-    ctx.fillRect(sx, 0, sW, sLen);
-  }
-  ctx.strokeStyle = 'rgba(18, 22, 30, 0.45)';
-  bCtx.strokeStyle = 'rgba(34, 34, 34, 0.6)';
-  for (let c = 0; c < 8; c++) {
-    let cx = Math.random() * 512;
-    let cy = Math.random() * 380;
-    let ang = Math.PI * 0.5 + (Math.random() - 0.5) * 0.9;
-    ctx.lineWidth = 1.2;
-    bCtx.lineWidth = 1.6;
-    ctx.beginPath();
-    bCtx.beginPath();
-    ctx.moveTo(cx, cy);
-    bCtx.moveTo(cx, cy);
-    for (let s = 0; s < 5; s++) {
-      ang += (Math.random() - 0.5) * 0.55;
-      cx += Math.cos(ang) * 16;
-      cy += Math.sin(ang) * 16;
-      ctx.lineTo(cx, cy);
-      bCtx.lineTo(cx, cy);
-    }
-    ctx.stroke();
-    bCtx.stroke();
-  }
-  for (let i = 0; i < 2600; i++) {
+  // Weathering streaks & grit
+  for (let i = 0; i < 2400; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
-    ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.032)' : 'rgba(0,0,0,0.068)';
+    ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.06)';
     ctx.fillRect(x, y, 2, 3);
-    bCtx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0.14)';
+    bCtx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
     bCtx.fillRect(x, y, 2, 2);
   }
 
@@ -376,59 +310,22 @@ export function createDesertFloorTextures(maxAnisotropy: number): FloorTextureSe
   rCtx.fillStyle = '#e5e5e5';
   rCtx.fillRect(0, 0, 512, 512);
 
-  // Wind-swept undulating sand ripples & dune drift
-  for (let y = 0; y < 512; y += 14) {
-    aCtx.fillStyle = y % 28 === 0 ? 'rgba(255,235,205,0.09)' : 'rgba(70,45,25,0.08)';
-    aCtx.fillRect(0, y, 512, 7);
-    bCtx.fillStyle = y % 28 === 0 ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.18)';
-    bCtx.fillRect(0, y, 512, 7);
-  }
-
-  // Sun-baked alkali silt patches & gravel roughness
-  for (let i = 0; i < 14; i++) {
-    const px = Math.random() * 512;
-    const py = Math.random() * 512;
-    const rad = 24 + Math.random() * 56;
-    const aGrad = aCtx.createRadialGradient(px, py, 2, px, py, rad);
-    aGrad.addColorStop(0, i % 2 === 0 ? 'rgba(132, 98, 64, 0.25)' : 'rgba(186, 152, 114, 0.22)');
-    aGrad.addColorStop(1, 'rgba(163, 126, 88, 0)');
-    aCtx.fillStyle = aGrad;
-    aCtx.beginPath();
-    aCtx.arc(px, py, rad, 0, Math.PI * 2);
-    aCtx.fill();
-
-    const rGrad = rCtx.createRadialGradient(px, py, 2, px, py, rad);
-    rGrad.addColorStop(0, 'rgba(176,176,176,0.45)');
-    rGrad.addColorStop(1, 'rgba(229,229,229,0)');
-    rCtx.fillStyle = rGrad;
-    rCtx.beginPath();
-    rCtx.arc(px, py, rad, 0, Math.PI * 2);
-    rCtx.fill();
+  // Wind-swept sand ripples
+  for (let y = 0; y < 512; y += 16) {
+    aCtx.fillStyle = y % 32 === 0 ? 'rgba(255,235,205,0.08)' : 'rgba(70,45,25,0.07)';
+    aCtx.fillRect(0, y, 512, 8);
+    bCtx.fillStyle = y % 32 === 0 ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0.16)';
+    bCtx.fillRect(0, y, 512, 8);
   }
 
   for (let i = 0; i < 6500; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
     const w = 1 + Math.random() * 2.5;
-    aCtx.fillStyle = Math.random() > 0.5 ? 'rgba(255,240,210,0.09)' : 'rgba(65,42,20,0.11)';
+    aCtx.fillStyle = Math.random() > 0.5 ? 'rgba(255,240,210,0.09)' : 'rgba(65,42,20,0.1)';
     aCtx.fillRect(x, y, w, w);
-    bCtx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.22)' : 'rgba(0,0,0,0.22)';
+    bCtx.fillStyle = Math.random() > 0.5 ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.2)';
     bCtx.fillRect(x, y, w, w);
-  }
-
-  // Scattered desert pebbles & rock chips
-  for (let p = 0; p < 140; p++) {
-    const px = Math.random() * 512;
-    const py = Math.random() * 512;
-    const pr = 1.6 + Math.random() * 3.4;
-    aCtx.fillStyle = Math.random() > 0.45 ? 'rgba(95, 72, 48, 0.42)' : 'rgba(196, 168, 134, 0.34)';
-    aCtx.beginPath();
-    aCtx.arc(px, py, pr, 0, Math.PI * 2);
-    aCtx.fill();
-    bCtx.fillStyle = 'rgba(235, 235, 235, 0.45)';
-    bCtx.beginPath();
-    bCtx.arc(px, py, pr, 0, Math.PI * 2);
-    bCtx.fill();
   }
 
   const map = new THREE.CanvasTexture(albedoCanvas);
@@ -462,28 +359,13 @@ export function createSandstoneTextures(maxAnisotropy: number): {
   bCtx.fillStyle = '#808080';
   bCtx.fillRect(0, 0, 512, 512);
 
-  // Sedimentary strata bands
-  for (let sy = 0; sy < 512; sy += 12) {
-    const tone = Math.sin(sy * 0.08) * 0.5 + 0.5;
-    ctx.fillStyle = tone > 0.5 ? 'rgba(255, 236, 205, 0.06)' : 'rgba(68, 42, 22, 0.07)';
-    ctx.fillRect(0, sy, 512, 8);
-    bCtx.fillStyle = tone > 0.5 ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)';
-    bCtx.fillRect(0, sy, 512, 6);
-  }
-
-  // Masonry blocks with subtle block-to-block tone variation
+  // Masonry blocks
   for (let row = 0; row < 8; row++) {
     const y = row * 64;
     const offset = (row % 2) * 64;
-    for (let x = offset - 128; x < 512; x += 128) {
-      if ((row + Math.floor(x / 128)) % 3 === 0) {
-        ctx.fillStyle = 'rgba(72, 46, 24, 0.08)';
-        ctx.fillRect(x + 2, y + 2, 124, 60);
-      }
-    }
-    ctx.fillStyle = 'rgba(60,38,20,0.32)';
+    ctx.fillStyle = 'rgba(60,38,20,0.28)';
     ctx.fillRect(0, y, 512, 3);
-    bCtx.fillStyle = '#282828';
+    bCtx.fillStyle = '#303030';
     bCtx.fillRect(0, y, 512, 4);
     for (let x = offset; x < 512; x += 128) {
       ctx.fillRect(x, y, 3, 64);
@@ -491,15 +373,9 @@ export function createSandstoneTextures(maxAnisotropy: number): {
     }
   }
 
-  // Sandstone weathering crevices & mineral pitting
-  for (let i = 0; i < 3000; i++) {
-    const px = Math.random() * 512;
-    const py = Math.random() * 512;
-    const bright = Math.random() > 0.5;
-    ctx.fillStyle = bright ? 'rgba(255,245,225,0.06)' : 'rgba(60,35,15,0.075)';
-    ctx.fillRect(px, py, 3, 2);
-    bCtx.fillStyle = bright ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.2)';
-    bCtx.fillRect(px, py, 3, 2);
+  for (let i = 0; i < 2400; i++) {
+    ctx.fillStyle = Math.random() > 0.5 ? 'rgba(255,245,225,0.05)' : 'rgba(60,35,15,0.06)';
+    ctx.fillRect(Math.random() * 512, Math.random() * 512, 3, 2);
   }
 
   const map = new THREE.CanvasTexture(canvas);
@@ -1069,50 +945,28 @@ export function createIslandFloorTextures(maxAnisotropy: number): FloorTextureSe
   rCtx.fillStyle = '#dcdcdc';
   rCtx.fillRect(0, 0, 512, 512);
 
-  for (let i = 0; i < 28; i++) {
+  for (let i = 0; i < 24; i++) {
     const px = Math.random() * 512;
     const py = Math.random() * 512;
-    const rad = 26 + Math.random() * 68;
+    const rad = 28 + Math.random() * 68;
     const grad = aCtx.createRadialGradient(px, py, 2, px, py, rad);
-    grad.addColorStop(0, i % 3 === 0 ? 'rgba(92, 118, 64, 0.38)' : i % 3 === 1 ? 'rgba(116, 102, 68, 0.34)' : 'rgba(42, 64, 38, 0.34)');
+    grad.addColorStop(0, i % 2 === 0 ? 'rgba(84, 108, 60, 0.36)' : 'rgba(116, 104, 72, 0.3)');
     grad.addColorStop(1, 'rgba(59, 83, 50, 0)');
     aCtx.fillStyle = grad;
     aCtx.beginPath();
     aCtx.arc(px, py, rad, 0, Math.PI * 2);
     aCtx.fill();
-
-    if (i % 2 === 0) {
-      const rGrad = rCtx.createRadialGradient(px, py, 2, px, py, rad);
-      rGrad.addColorStop(0, 'rgba(165,165,165,0.45)');
-      rGrad.addColorStop(1, 'rgba(220,220,220,0)');
-      rCtx.fillStyle = rGrad;
-      rCtx.beginPath();
-      rCtx.arc(px, py, rad, 0, Math.PI * 2);
-      rCtx.fill();
-    }
   }
 
-  for (let i = 0; i < 7600; i++) {
+  for (let i = 0; i < 7200; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
     const w = 1 + Math.random() * 2.4;
     const bright = Math.random() > 0.48;
-    aCtx.fillStyle = bright ? 'rgba(190, 215, 130, 0.075)' : 'rgba(18, 28, 16, 0.15)';
+    aCtx.fillStyle = bright ? 'rgba(190, 215, 130, 0.06)' : 'rgba(18, 28, 16, 0.14)';
     aCtx.fillRect(x, y, w, w);
-    bCtx.fillStyle = bright ? 'rgba(255,255,255,0.22)' : 'rgba(0,0,0,0.22)';
+    bCtx.fillStyle = bright ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.18)';
     bCtx.fillRect(x, y, w, w);
-  }
-
-  // Grass blade micro-tufts & volcanic soil pebbles
-  for (let g = 0; g < 420; g++) {
-    const gx = Math.random() * 512;
-    const gy = Math.random() * 512;
-    aCtx.strokeStyle = Math.random() > 0.4 ? 'rgba(128, 164, 82, 0.35)' : 'rgba(34, 54, 28, 0.38)';
-    aCtx.lineWidth = 1.1;
-    aCtx.beginPath();
-    aCtx.moveTo(gx, gy);
-    aCtx.lineTo(gx + (Math.random() - 0.5) * 4, gy - 3 - Math.random() * 4);
-    aCtx.stroke();
   }
 
   const map = new THREE.CanvasTexture(albedoCanvas);
@@ -1142,46 +996,30 @@ export function createOceanTextures(maxAnisotropy: number): {
   const [bumpCanvas, bCtx] = makeCanvas(512);
 
   const baseGrad = ctx.createLinearGradient(0, 0, 0, 512);
-  baseGrad.addColorStop(0, '#06324f');
-  baseGrad.addColorStop(0.5, '#0b517a');
-  baseGrad.addColorStop(1, '#06324f');
+  baseGrad.addColorStop(0, '#083b5c');
+  baseGrad.addColorStop(0.5, '#0c4e74');
+  baseGrad.addColorStop(1, '#083b5c');
   ctx.fillStyle = baseGrad;
   ctx.fillRect(0, 0, 512, 512);
 
   bCtx.fillStyle = '#808080';
   bCtx.fillRect(0, 0, 512, 512);
 
-  // Subtle subsurface caustic cells
-  for (let c = 0; c < 48; c++) {
-    const cx = Math.random() * 512;
-    const cy = Math.random() * 512;
-    const rad = 22 + Math.random() * 46;
-    const cGrad = ctx.createRadialGradient(cx, cy, 4, cx, cy, rad);
-    cGrad.addColorStop(0, 'rgba(34, 211, 238, 0.14)');
-    cGrad.addColorStop(0.65, 'rgba(14, 116, 144, 0.08)');
-    cGrad.addColorStop(1, 'rgba(8, 59, 92, 0)');
-    ctx.fillStyle = cGrad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Layered directional ocean swells + crisp whitecap wave crests
-  for (let i = 0; i < 760; i++) {
+  // Layered directional ocean swells + subtle whitecap glints
+  for (let i = 0; i < 620; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
-    const len = 24 + Math.random() * 62;
-    const isCrest = Math.random() > 0.4;
-    const isFoam = isCrest && Math.random() > 0.84;
+    const len = 22 + Math.random() * 54;
+    const isCrest = Math.random() > 0.42;
     ctx.fillStyle = isCrest
-      ? isFoam
-        ? 'rgba(224, 242, 254, 0.34)'
-        : 'rgba(56, 189, 248, 0.2)'
-      : 'rgba(4, 28, 46, 0.34)';
-    ctx.fillRect(x, y, len, isFoam ? 2.2 : isCrest ? 3.0 : 5.0);
+      ? Math.random() > 0.85
+        ? 'rgba(186, 230, 253, 0.22)'
+        : 'rgba(56, 189, 248, 0.16)'
+      : 'rgba(5, 34, 54, 0.28)';
+    ctx.fillRect(x, y, len, isCrest ? 2.5 : 4.5);
 
-    bCtx.fillStyle = isCrest ? (isFoam ? 'rgba(255,255,255,0.44)' : 'rgba(240,240,240,0.32)') : 'rgba(0,0,0,0.34)';
-    bCtx.fillRect(x, y, len, 4.5);
+    bCtx.fillStyle = isCrest ? 'rgba(255,255,255,0.28)' : 'rgba(0,0,0,0.26)';
+    bCtx.fillRect(x, y, len, 4);
   }
 
   const map = new THREE.CanvasTexture(canvas);
