@@ -42,21 +42,24 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           email: cleanEmail || undefined,
         }),
       });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
+      const ct = res.headers.get('content-type') || '';
+      if (!res.ok || !ct.includes('application/json')) {
+        const errData = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
         throw new Error(errData.error || 'Unable to reach account server.');
       }
       const data = await res.json();
       onComplete(data.account as PlayerAccount);
     } catch {
-      // Offline / fallback guest profile if backend unreachable
+      // Static-host / offline local persistent profile
+      const keepPrev = currentAccount && currentAccount.username === cleanName.slice(0, 18);
       onComplete({
-        id: `guest-${Date.now()}`,
+        id: keepPrev ? currentAccount.id : `local-${Date.now()}`,
         username: cleanName.slice(0, 18),
-        isGuest: true,
-        kills: 0,
-        deaths: 0,
-        matches: 0,
+        email: cleanEmail || undefined,
+        isGuest: !cleanEmail,
+        kills: keepPrev ? currentAccount.kills : 0,
+        deaths: keepPrev ? currentAccount.deaths : 0,
+        matches: keepPrev ? currentAccount.matches : 0,
       });
     } finally {
       setSubmitting(false);

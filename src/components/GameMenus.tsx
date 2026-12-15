@@ -1464,16 +1464,20 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                           className={`text-[11px] font-mono tabular-nums ${
                             backendProbe === null
                               ? 'text-slate-400'
-                              : backendProbe.statefulWs
+                              : backendProbe.backendMode === 'node-ws'
                               ? 'text-emerald-400'
+                              : backendProbe.backendMode === 'static-relay'
+                              ? 'text-sky-400'
                               : 'text-rose-400'
                           }`}
                         >
                           {backendProbe === null
-                            ? 'Probing WS...'
-                            : backendProbe.statefulWs
-                            ? `WS Ready · ${backendProbe.latencyMs ?? 1}ms`
-                            : 'WS Offline'}
+                            ? 'Connecting...'
+                            : backendProbe.backendMode === 'node-ws'
+                            ? `Node WS · ${backendProbe.latencyMs ?? 1}ms`
+                            : backendProbe.backendMode === 'static-relay'
+                            ? `Cloud Relay · ${backendProbe.latencyMs ?? 1}ms`
+                            : 'Offline'}
                         </span>
                         <button
                           type="button"
@@ -1485,7 +1489,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                       </div>
                     </div>
 
-                    {(showServerConfig || (backendProbe !== null && !backendProbe.statefulWs)) && (
+                    {(showServerConfig || (backendProbe !== null && backendProbe.backendMode === 'offline')) && (
                       <div className="p-2.5 rounded-md bg-[#0d121c] border border-slate-700/80 space-y-2">
                         <div className="flex items-center justify-between text-[11px]">
                           <span className="font-semibold text-slate-200">Multiplayer Server URL</span>
@@ -1498,7 +1502,7 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                             type="text"
                             value={serverUrlInput}
                             onChange={(e) => setServerUrlInput(e.target.value)}
-                            placeholder="https://your-node-host.wasmer.app (blank = Same Host)"
+                            placeholder="Optional Node URL (blank = Auto / Cloud Relay)"
                             className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-[#121824] border border-slate-700 focus:border-sky-400 focus:outline-none text-[11px] font-mono text-white"
                           />
                           <button
@@ -1526,9 +1530,9 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                             </button>
                           )}
                         </div>
-                        {backendProbe !== null && !backendProbe.statefulWs && (
+                        {backendProbe !== null && backendProbe.backendMode === 'offline' && (
                           <p className="text-[11px] text-amber-300/95 leading-snug">
-                            No live WebSocket server responded on this host. If deployed as static files (e.g., Wasmer Static or Poki CDN), deploy <span className="font-mono">node server.ts</span> on a Node host with WebSockets enabled and enter its URL above.
+                            Custom server or cloud relay unreachable. Click <span className="font-semibold text-white">Auto</span> to use built-in Serverless Cloud Relay, or verify your WebSocket URL.
                           </p>
                         )}
                       </div>
@@ -1716,14 +1720,14 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                       </button>
                     </div>
 
-                    {backendProbe !== null && !backendProbe.statefulWs ? (
+                    {backendProbe !== null && backendProbe.backendMode === 'offline' ? (
                       <div className="flex-1 flex flex-col items-center justify-center py-8 px-4 text-center border border-dashed border-rose-500/40 bg-rose-950/15 rounded-lg">
                         <Globe className="w-8 h-8 text-rose-400 mb-2" />
                         <div className="text-sm font-semibold text-rose-200">
-                          WebSocket Multiplayer Backend Unreachable
+                          Multiplayer Relay Unreachable
                         </div>
                         <p className="text-xs text-slate-300 mt-1.5 max-w-md leading-relaxed">
-                          This origin is not answering <span className="font-mono text-amber-300">/api/health</span> &amp; <span className="font-mono text-amber-300">/ws</span>. On Wasmer, deploy as a stateful Node app (<span className="font-mono">npm run build &amp;&amp; npm start</span>) instead of static-only hosting, or paste your WebSocket server URL in the <span className="font-semibold text-white">Server</span> field on the left.
+                          Could not reach the configured WebSocket endpoint or fallback cloud relay. Check your network connection or click <span className="font-semibold text-white">Auto</span> under <span className="font-semibold text-white">Server</span>.
                         </p>
                       </div>
                     ) : rooms.length === 0 ? (
@@ -1731,7 +1735,9 @@ export const GameMenus: React.FC<GameMenusProps> = ({
                         <Globe className="w-8 h-8 text-slate-600 mb-2" />
                         <div className="text-sm font-medium text-slate-300">No active human rooms yet</div>
                         <p className="text-xs text-slate-500 mt-1 max-w-sm">
-                          Select a quick preset above (like <span className="font-mono text-lime-300">zombies-cqb</span> or <span className="font-mono text-slate-300">cqb-5v5</span>) and click Connect. Other players see your room live here!
+                          {backendProbe?.backendMode === 'static-relay'
+                            ? 'Serverless Cloud Relay is active for static hosting. Pick a preset or enter a Room Code and click Connect — players on any device can join live!'
+                            : 'Select a quick preset above (like zombies-cqb or cqb-5v5) and click Connect. Other players see your room live here!'}
                         </p>
                       </div>
                     ) : (

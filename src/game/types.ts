@@ -351,6 +351,7 @@ export interface HudSnapshot {
   mpHumanCount: number;
   mpPingMs: number | null;
   mpStatus: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'unavailable';
+  mpBackendMode: 'node-ws' | 'static-relay';
   blueScore: number;
   redScore: number;
   scoreLimit: number;

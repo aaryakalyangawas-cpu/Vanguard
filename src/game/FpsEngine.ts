@@ -315,6 +315,7 @@ export class FpsEngine {
   private mpHumanCount = 1;
   private mpPingMs: number | null = null;
   private mpStatus: MultiplayerStatus = 'idle';
+  private mpBackendMode: 'node-ws' | 'static-relay' = 'node-ws';
   private mpIsRoomHost = true;
   private landingDip = 0;
   private adMuted = false;
@@ -788,15 +789,19 @@ export class FpsEngine {
 
   private setupMultiplayerHandlers() {
     this.mpClient.setCallbacks({
-      onConnectionChange: (connected, status, pingMs) => {
+      onConnectionChange: (connected, status, pingMs, backendMode) => {
         this.mpConnected = connected;
         this.mpStatus = status;
         this.mpPingMs = pingMs;
+        if (backendMode) {
+          this.mpBackendMode = backendMode;
+        }
         this.emitHud();
       },
       onJoined: (info: JoinedRoomInfo) => {
         this.mpConnected = true;
         this.mpStatus = 'connected';
+        this.mpBackendMode = this.mpClient.backendMode;
         const mapChanged = this.arena.mapId !== info.mapId;
         const rulesChanged =
           this.config.matchMode !== info.matchMode ||
@@ -8815,6 +8820,7 @@ export class FpsEngine {
       mpHumanCount: this.mpHumanCount,
       mpPingMs: this.mpPingMs,
       mpStatus: this.mpStatus,
+      mpBackendMode: this.mpBackendMode,
       blueScore: this.blueScore,
       redScore: this.redScore,
       scoreLimit: this.config.scoreLimit,

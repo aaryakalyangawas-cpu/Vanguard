@@ -1,8 +1,10 @@
 import { MapId, MatchMode, MultiplayerRoomSummary, TeamId, WeaponId } from './types';
+import { probeStaticRelayRooms, StaticRelayTransport } from './staticRelay';
 
 const MP_SERVER_STORAGE_KEY = 'vanguard_mp_server_url_v1';
 
 export type MultiplayerStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'unavailable';
+export type MultiplayerBackendMode = 'node-ws' | 'static-relay' | 'offline';
 
 export function normalizeServerBaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -239,22 +241,79 @@ export interface MultiplayerCallbacks {
   onRemoteMountRepair?: (msg: RemoteMountRepairMsg) => void;
   onRemoteBeltPickup?: (msg: RemoteBeltPickupMsg) => void;
   onRemoteTrenchDig?: (msg: RemoteTrenchDigMsg) => void;
-  onConnectionChange?: (connected: boolean, status: MultiplayerStatus, pingMs: number | null) => void;
+  onConnectionChange?: (
+    connected: boolean,
+    status: MultiplayerStatus,
+    pingMs: number | null,
+    backendMode?: 'node-ws' | 'static-relay'
+  ) => void;
+}
+
+let cachedOriginBackend: { mode: 'node-ws' | 'static-relay'; checkedAt: number } | null = null;
+
+async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { cache: 'no-store', signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function detectSameOriginStatefulWs(): Promise<boolean> {
+  if (cachedOriginBackend && Date.now() - cachedOriginBackend.checkedAt < 15_000) {
+    return cachedOriginBackend.mode === 'node-ws';
+  }
+  try {
+    const res = await fetchWithTimeout('/api/health', 1600);
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
+      const json = await res.json().catch(() => null);
+      if (json?.ok && json?.mode === 'stateful-ws') {
+        cachedOriginBackend = { mode: 'node-ws', checkedAt: Date.now() };
+        return true;
+      }
+    }
+  } catch {
+    // Static host or network error -> fall through
+  }
+  cachedOriginBackend = { mode: 'static-relay', checkedAt: Date.now() };
+  return false;
 }
 
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
-  public playerId: string | null = null;
+  private relay: StaticRelayTransport | null = null;
+  private _wsPlayerId: string | null = null;
   public connected = false;
   public status: MultiplayerStatus = 'idle';
   public pingMs: number | null = null;
+  public backendMode: 'node-ws' | 'static-relay' = 'node-ws';
   private callbacks: MultiplayerCallbacks = {};
-  private pendingJoin: Record<string, unknown> | null = null;
+  private pendingJoin: {
+    type: 'join';
+    roomId: string;
+    username: string;
+    team: TeamId;
+    mapId: MapId;
+    matchMode: MatchMode;
+    teamSize: 4 | 5 | 6 | 10;
+    scoreLimit: number;
+    botFill: boolean;
+    weaponId: WeaponId;
+    resetIfEnded?: boolean;
+  } | null = null;
   private manualDisconnect = false;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
   private lastPingSentAt = 0;
   private consecutiveFailures = 0;
+  private joinSeq = 0;
+
+  public get playerId(): string | null {
+    return this.relay ? this.relay.playerId : this._wsPlayerId;
+  }
 
   public setCallbacks(cb: MultiplayerCallbacks) {
     this.callbacks = cb;
@@ -274,7 +333,7 @@ export class MultiplayerClient {
   private emitStatus(connected: boolean, status: MultiplayerStatus) {
     this.connected = connected;
     this.status = status;
-    this.callbacks.onConnectionChange?.(connected, status, this.pingMs);
+    this.callbacks.onConnectionChange?.(connected, status, this.pingMs, this.backendMode);
   }
 
   public connectAndJoin(params: {
@@ -292,6 +351,24 @@ export class MultiplayerClient {
     this.manualDisconnect = false;
     this.consecutiveFailures = 0;
     this.pendingJoin = { type: 'join', ...params };
+    this.joinSeq += 1;
+    const seq = this.joinSeq;
+
+    const override = getMultiplayerServerOverride();
+    if (override) {
+      if (this.relay) {
+        this.relay.disconnect(false);
+        this.relay = null;
+      }
+      this.backendMode = 'node-ws';
+      this.openSocket(false);
+      return;
+    }
+
+    if (this.relay) {
+      this.startStaticRelay(params);
+      return;
+    }
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(this.pendingJoin));
@@ -302,7 +379,53 @@ export class MultiplayerClient {
       return;
     }
 
-    this.openSocket();
+    this.emitStatus(false, 'connecting');
+    void detectSameOriginStatefulWs().then((hasNodeWs) => {
+      if (this.manualDisconnect || seq !== this.joinSeq || !this.pendingJoin) return;
+      if (hasNodeWs) {
+        this.backendMode = 'node-ws';
+        this.openSocket(true);
+      } else {
+        this.startStaticRelay(params);
+      }
+    });
+  }
+
+  private startStaticRelay(params: {
+    roomId: string;
+    username: string;
+    team: TeamId;
+    mapId: MapId;
+    matchMode: MatchMode;
+    teamSize: 4 | 5 | 6 | 10;
+    scoreLimit: number;
+    botFill: boolean;
+    weaponId: WeaponId;
+    resetIfEnded?: boolean;
+  }) {
+    this.clearTimers();
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore
+      }
+      this.ws = null;
+    }
+    this.backendMode = 'static-relay';
+    cachedOriginBackend = { mode: 'static-relay', checkedAt: Date.now() };
+    this.relay = new StaticRelayTransport();
+    this.relay.setCallbacks({
+      ...this.callbacks,
+      onConnectionChange: (connected, status, pingMs) => {
+        this.connected = connected;
+        this.status = status;
+        this.pingMs = pingMs;
+        this.backendMode = 'static-relay';
+        this.callbacks.onConnectionChange?.(connected, status, pingMs, 'static-relay');
+      },
+    });
+    this.relay.connectAndJoin(params);
   }
 
   private sendPing(ws: WebSocket) {
@@ -312,7 +435,7 @@ export class MultiplayerClient {
     }
   }
 
-  private openSocket() {
+  private openSocket(allowStaticFallback: boolean) {
     this.clearTimers();
     this.emitStatus(false, this.consecutiveFailures > 0 ? 'reconnecting' : 'connecting');
 
@@ -320,14 +443,20 @@ export class MultiplayerClient {
     try {
       ws = new WebSocket(getWsUrl());
     } catch {
+      if (allowStaticFallback && this.pendingJoin) {
+        this.startStaticRelay(this.pendingJoin);
+        return;
+      }
       this.consecutiveFailures += 1;
       this.emitStatus(false, 'unavailable');
       return;
     }
     this.ws = ws;
+    let openedOnce = false;
 
     ws.onopen = () => {
       if (this.ws !== ws) return;
+      openedOnce = true;
       this.consecutiveFailures = 0;
       this.emitStatus(true, 'connected');
       if (this.pendingJoin) {
@@ -346,14 +475,14 @@ export class MultiplayerClient {
         if (msg.type === 'pong') {
           if (this.lastPingSentAt > 0) {
             this.pingMs = Math.max(1, Math.round(performance.now() - this.lastPingSentAt));
-            this.callbacks.onConnectionChange?.(true, 'connected', this.pingMs);
+            this.callbacks.onConnectionChange?.(true, 'connected', this.pingMs, 'node-ws');
           }
           return;
         }
         if (msg.type === 'welcome') {
-          this.playerId = msg.playerId;
+          this._wsPlayerId = msg.playerId;
         } else if (msg.type === 'joined') {
-          this.playerId = msg.playerId;
+          this._wsPlayerId = msg.playerId;
           this.callbacks.onJoined?.(msg as JoinedRoomInfo);
         } else if (msg.type === 'room_snapshot') {
           this.callbacks.onSnapshot?.(msg as RoomSnapshotMsg);
@@ -388,6 +517,12 @@ export class MultiplayerClient {
       this.clearTimers();
       this.ws = null;
       this.pingMs = null;
+
+      if (!this.manualDisconnect && allowStaticFallback && !openedOnce && this.pendingJoin) {
+        this.startStaticRelay(this.pendingJoin);
+        return;
+      }
+
       this.consecutiveFailures += 1;
 
       if (!this.manualDisconnect && this.pendingJoin) {
@@ -397,7 +532,7 @@ export class MultiplayerClient {
         const delayMs = Math.min(8000, 1200 * Math.pow(1.6, Math.min(4, this.consecutiveFailures - 1)));
         this.reconnectTimer = window.setTimeout(() => {
           if (!this.manualDisconnect && this.pendingJoin) {
-            this.openSocket();
+            this.openSocket(false);
           }
         }, delayMs);
       } else {
@@ -408,6 +543,9 @@ export class MultiplayerClient {
     ws.onerror = () => {
       if (this.ws !== ws) return;
       this.pingMs = null;
+      if (!openedOnce && allowStaticFallback) {
+        return;
+      }
       const nextStatus: MultiplayerStatus =
         this.consecutiveFailures >= 2 ? 'unavailable' : 'reconnecting';
       this.emitStatus(false, nextStatus);
@@ -442,12 +580,20 @@ export class MultiplayerClient {
       destroyed: boolean;
     };
   }) {
+    if (this.relay) {
+      this.relay.sendState(payload);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'state', ...payload }));
     }
   }
 
   public sendFire(payload: Omit<RemoteFireMsg, 'type' | 'playerId'>) {
+    if (this.relay) {
+      this.relay.sendFire(payload);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'fire', ...payload }));
     }
@@ -459,18 +605,30 @@ export class MultiplayerClient {
     isHeadshot: boolean;
     weaponShort: string;
   }) {
+    if (this.relay) {
+      this.relay.sendHit(payload);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'hit', ...payload }));
     }
   }
 
   public sendBotKill(team: TeamId, gunGameTier?: number, zombieWave?: number) {
+    if (this.relay) {
+      this.relay.sendBotKill(team, gunGameTier, zombieWave);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'bot_kill', team, gunGameTier, zombieWave }));
     }
   }
 
   public sendAirstrike(tx: number, ty: number, tz: number, yaw: number) {
+    if (this.relay) {
+      this.relay.sendAirstrike(tx, ty, tz, yaw);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'airstrike', tx, ty, tz, yaw }));
     }
@@ -485,42 +643,70 @@ export class MultiplayerClient {
     vz: number,
     fuse: number
   ) {
+    if (this.relay) {
+      this.relay.sendGrenade(x, y, z, vx, vy, vz, fuse);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'grenade', x, y, z, vx, vy, vz, fuse }));
     }
   }
 
   public sendWallDamage(wallId: string, damage: number) {
+    if (this.relay) {
+      this.relay.sendWallDamage(wallId, damage);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'wall_hit', wallId, damage }));
     }
   }
 
   public sendBarrelDamage(barrelId: string, damage: number) {
+    if (this.relay) {
+      this.relay.sendBarrelDamage(barrelId, damage);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'barrel_hit', barrelId, damage }));
     }
   }
 
   public sendMountDestroy(mountId: string) {
+    if (this.relay) {
+      this.relay.sendMountDestroy(mountId);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'mount_destroy', mountId }));
     }
   }
 
   public sendMountRepair(mountId: string) {
+    if (this.relay) {
+      this.relay.sendMountRepair(mountId);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'mount_repair', mountId }));
     }
   }
 
   public sendBeltPickup(beltId: string) {
+    if (this.relay) {
+      this.relay.sendBeltPickup(beltId);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'belt_pickup', beltId }));
     }
   }
 
   public sendTrenchDig(x: number, y: number, z: number, yaw: number) {
+    if (this.relay) {
+      this.relay.sendTrenchDig(x, y, z, yaw);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'trench_dig', x, y, z, yaw }));
     }
@@ -528,10 +714,15 @@ export class MultiplayerClient {
 
   public disconnect() {
     this.manualDisconnect = true;
+    this.joinSeq += 1;
     this.pendingJoin = null;
     this.pingMs = null;
     this.consecutiveFailures = 0;
     this.clearTimers();
+    if (this.relay) {
+      this.relay.disconnect(false);
+      this.relay = null;
+    }
     if (this.ws) {
       const oldWs = this.ws;
       this.ws = null;
@@ -548,32 +739,74 @@ export class MultiplayerClient {
 export interface BackendProbeResult {
   online: boolean;
   statefulWs: boolean;
+  backendMode: MultiplayerBackendMode;
   latencyMs: number | null;
   rooms: MultiplayerRoomSummary[];
   endpoint: string;
 }
 
 export async function probeMultiplayerBackend(): Promise<BackendProbeResult> {
-  const base = getApiBaseUrl();
+  const override = getMultiplayerServerOverride();
+  const base = override || '';
   const endpoint = base || window.location.origin;
   const started = performance.now();
+
   try {
     const [healthRes, roomsRes] = await Promise.all([
-      fetch(`${base}/api/health`, { cache: 'no-store' }),
-      fetch(`${base}/api/rooms`, { cache: 'no-store' }),
+      fetchWithTimeout(`${base}/api/health`, 2000),
+      fetchWithTimeout(`${base}/api/rooms`, 2000),
     ]);
     const latencyMs = Math.max(1, Math.round(performance.now() - started));
-    if (!healthRes.ok || !roomsRes.ok) {
-      return { online: false, statefulWs: false, latencyMs: null, rooms: [], endpoint };
+    const healthCt = healthRes.headers.get('content-type') || '';
+    const roomsCt = roomsRes.headers.get('content-type') || '';
+    if (
+      healthRes.ok &&
+      roomsRes.ok &&
+      healthCt.includes('application/json') &&
+      roomsCt.includes('application/json')
+    ) {
+      const healthJson = await healthRes.json().catch(() => null);
+      const roomsJson = await roomsRes.json().catch(() => null);
+      if (healthJson?.ok && healthJson?.mode === 'stateful-ws') {
+        if (!override) {
+          cachedOriginBackend = { mode: 'node-ws', checkedAt: Date.now() };
+        }
+        const rooms = Array.isArray(roomsJson?.rooms) ? roomsJson.rooms : [];
+        return {
+          online: true,
+          statefulWs: true,
+          backendMode: 'node-ws',
+          latencyMs,
+          rooms,
+          endpoint,
+        };
+      }
     }
-    const healthJson = await healthRes.json().catch(() => null);
-    const roomsJson = await roomsRes.json().catch(() => null);
-    const statefulWs = Boolean(healthJson && healthJson.ok && healthJson.mode === 'stateful-ws');
-    const rooms = Array.isArray(roomsJson?.rooms) ? roomsJson.rooms : [];
-    return { online: Boolean(healthJson?.ok), statefulWs, latencyMs, rooms, endpoint };
   } catch {
-    return { online: false, statefulWs: false, latencyMs: null, rooms: [], endpoint };
+    // Same-origin is static or unreachable -> fall through to serverless relay when in Auto mode
   }
+
+  if (!override) {
+    cachedOriginBackend = { mode: 'static-relay', checkedAt: Date.now() };
+    const relay = await probeStaticRelayRooms();
+    return {
+      online: relay.online,
+      statefulWs: false,
+      backendMode: relay.online ? 'static-relay' : 'offline',
+      latencyMs: relay.latencyMs,
+      rooms: relay.rooms,
+      endpoint: 'Serverless Cloud Relay (WSS)',
+    };
+  }
+
+  return {
+    online: false,
+    statefulWs: false,
+    backendMode: 'offline',
+    latencyMs: null,
+    rooms: [],
+    endpoint,
+  };
 }
 
 export async function fetchActiveRooms(): Promise<MultiplayerRoomSummary[]> {

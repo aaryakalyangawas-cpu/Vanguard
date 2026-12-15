@@ -294,6 +294,23 @@ export default function App() {
       statsSubmittedForMatchRef.current = true;
       const selfEntry = hud.scoreboard.find((e) => e.isPlayer);
       if (!selfEntry) return;
+      const applyLocalStatsFallback = () => {
+        setAccount((prev) => {
+          if (!prev) return prev;
+          const updated: PlayerAccount = {
+            ...prev,
+            kills: prev.kills + selfEntry.kills,
+            deaths: prev.deaths + selfEntry.deaths,
+            matches: prev.matches + 1,
+          };
+          try {
+            localStorage.setItem(ACCOUNT_STORAGE_KEY, JSON.stringify(updated));
+          } catch {
+            // ignore
+          }
+          return updated;
+        });
+      };
       void fetch(`${getApiBaseUrl()}/api/auth/stats`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -303,7 +320,10 @@ export default function App() {
           deathsDelta: selfEntry.deaths,
         }),
       })
-        .then((r) => (r.ok ? r.json() : null))
+        .then((r) => {
+          const ct = r.headers.get('content-type') || '';
+          return r.ok && ct.includes('application/json') ? r.json() : null;
+        })
         .then((data) => {
           if (data?.account) {
             setAccount(data.account as PlayerAccount);
@@ -312,10 +332,12 @@ export default function App() {
             } catch {
               // ignore
             }
+          } else {
+            applyLocalStatsFallback();
           }
         })
         .catch(() => {
-          // ignore offline stat sync error
+          applyLocalStatsFallback();
         });
     }
   }, [hud, account]);

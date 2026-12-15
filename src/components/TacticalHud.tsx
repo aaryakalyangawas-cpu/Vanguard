@@ -702,7 +702,9 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                 <span className="hidden sm:inline">
                   ·{' '}
                   {hud.mpConnected
-                    ? `LIVE (${hud.roomId})${hud.mpPingMs !== null ? ` · ${hud.mpPingMs}ms` : ''}`
+                    ? `${hud.mpBackendMode === 'static-relay' ? 'CLOUD' : 'LIVE'} (${hud.roomId})${
+                        hud.mpPingMs !== null ? ` · ${hud.mpPingMs}ms` : ''
+                      }`
                     : hud.mpStatus === 'unavailable'
                     ? 'WS OFFLINE'
                     : hud.mpStatus === 'reconnecting'
