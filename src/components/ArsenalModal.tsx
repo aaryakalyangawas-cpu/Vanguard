@@ -13,6 +13,7 @@ interface ArsenalModalProps {
   dropsUsed: number;
   dropsMax: number;
   adBusy: boolean;
+  isGunRange?: boolean;
   onEquipSlot: (slotIndex: 0 | 1 | 2, weaponId: WeaponId) => void;
   onRefillBelts: () => void;
   onAdOrdnanceDrop: () => void;
@@ -34,6 +35,7 @@ export const ArsenalModal: React.FC<ArsenalModalProps> = ({
   dropsUsed,
   dropsMax,
   adBusy,
+  isGunRange = false,
   onEquipSlot,
   onRefillBelts,
   onAdOrdnanceDrop,
@@ -65,10 +67,10 @@ export const ArsenalModal: React.FC<ArsenalModalProps> = ({
           <div>
             <div className="flex items-center gap-2 text-cyan-400 text-[11px] sm:text-xs font-mono uppercase tracking-wider">
               <Shield className="w-4 h-4" />
-              {arsenalName} · Field Armory
+              {isGunRange ? 'Gun Range · Instant Swap' : `${arsenalName} · Field Armory`}
             </div>
             <h2 className="font-display text-lg sm:text-xl font-bold text-white mt-0.5">
-              50-Weapon Tactical Arsenal
+              {isGunRange ? 'Test Any of the 50 Weapons' : '50-Weapon Tactical Arsenal'}
             </h2>
           </div>
 
@@ -83,26 +85,28 @@ export const ArsenalModal: React.FC<ArsenalModalProps> = ({
                 Heavy Belts ({carriedBelts}/{maxCarriedBelts})
               </span>
             </button>
-            <button
-              type="button"
-              disabled={adBusy || dropsUsed >= dropsMax}
-              onClick={onAdOrdnanceDrop}
-              className="min-h-[40px] flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/60 text-cyan-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              <Flame className="w-4 h-4 shrink-0" />
-              <span>
-                {adBusy
-                  ? 'Loading Ad...'
-                  : `Ad Drop · +2 Belts & +1 Strike (${Math.max(0, dropsMax - dropsUsed)}/${dropsMax})`}
-              </span>
-            </button>
+            {!isGunRange && (
+              <button
+                type="button"
+                disabled={adBusy || dropsUsed >= dropsMax}
+                onClick={onAdOrdnanceDrop}
+                className="min-h-[40px] flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 border border-cyan-400/60 text-cyan-200 font-semibold text-xs transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Flame className="w-4 h-4 shrink-0" />
+                <span>
+                  {adBusy
+                    ? 'Loading Ad...'
+                    : `Ad Drop · +2 Belts & +1 Strike (${Math.max(0, dropsMax - dropsUsed)}/${dropsMax})`}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
               className="min-h-[40px] flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Check className="w-4 h-4" />
-              Resupply &amp; Deploy
+              {isGunRange ? 'Equip & Test' : 'Resupply & Deploy'}
             </button>
             <button
               type="button"

@@ -1,4 +1,14 @@
-import { MapId, MatchMode, MultiplayerRoomSummary, TeamId, WeaponId } from './types';
+import {
+  ChatChannel,
+  ChatMessage,
+  CommsPeerInfo,
+  MapId,
+  MatchMode,
+  MultiplayerRoomSummary,
+  RtcSignalMsg,
+  TeamId,
+  WeaponId,
+} from './types';
 import type {
   JoinedRoomInfo,
   MultiplayerCallbacks,
@@ -414,6 +424,8 @@ export async function probeStaticRelayRooms(): Promise<{
 interface RelayPlayerRecord extends RemoteHumanState {
   joinOrderKey: string;
   lastSeenAt: number;
+  inMatch?: boolean;
+  micActive?: boolean;
 }
 
 interface RelayJoinParams {
@@ -427,6 +439,8 @@ interface RelayJoinParams {
   botFill: boolean;
   weaponId: WeaponId;
   resetIfEnded?: boolean;
+  inMatch?: boolean;
+  micActive?: boolean;
 }
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
@@ -461,6 +475,8 @@ export class StaticRelayTransport {
   private destroyedBarrels = new Set<string>();
   private destroyedMounts = new Set<string>();
   private trenches: Array<{ x: number; y: number; z: number; yaw: number }> = [];
+  private chatHistory: ChatMessage[] = [];
+  private lastChatAt = 0;
 
   private joinedEmitted = false;
   private joinWaitTimer: number | null = null;
@@ -524,16 +540,43 @@ export class StaticRelayTransport {
   }
 
   public connectAndJoin(params: RelayJoinParams) {
-    this.disconnect(false);
-    this.manualDisconnect = false;
-    this.consecutiveFailures = 0;
-    this.joinParams = params;
-    this.roomId =
+    const normalizedRoom =
       params.roomId
         .trim()
         .toUpperCase()
         .replace(/[^A-Z0-9_-]/g, '')
         .slice(0, 16) || 'ALPHA-1';
+
+    if (this.conn?.connected && this.joinedEmitted && this.roomId === normalizedRoom) {
+      this.joinParams = params;
+      this.mapId = params.mapId;
+      this.matchMode = params.matchMode;
+      this.teamSize = params.teamSize;
+      this.scoreLimit = ([25, 50, 75].includes(params.scoreLimit) ? params.scoreLimit : 50) as 25 | 50 | 75;
+      this.botFill = params.botFill;
+      const self = this.players.get(this.playerId);
+      if (self) {
+        self.username = params.username.trim().slice(0, 18) || 'Vanguard';
+        self.team = params.matchMode === 'zombies' ? 'blue' : params.team;
+        self.weaponId = params.weaponId || 'm4a1';
+        self.inMatch = params.inMatch !== false;
+        if (params.micActive !== undefined) self.micActive = params.micActive;
+      }
+      this.sendCommsMeta({
+        username: params.username.trim().slice(0, 18) || 'Vanguard',
+        team: params.matchMode === 'zombies' ? 'blue' : params.team,
+        inMatch: params.inMatch !== false,
+        micActive: params.micActive,
+      });
+      this.finalizeJoin(true);
+      return;
+    }
+
+    this.disconnect(false);
+    this.manualDisconnect = false;
+    this.consecutiveFailures = 0;
+    this.joinParams = params;
+    this.roomId = normalizedRoom;
     this.joinOrderKey = `${String(Date.now()).padStart(14, '0')}:${this.playerId}`;
     this.openConnection();
   }
@@ -548,6 +591,7 @@ export class StaticRelayTransport {
     this.destroyedBarrels.clear();
     this.destroyedMounts.clear();
     this.trenches = [];
+    this.chatHistory = [];
 
     this.emitStatus(false, this.consecutiveFailures > 0 ? 'reconnecting' : 'connecting');
 
@@ -590,6 +634,8 @@ export class StaticRelayTransport {
           vehicleId: null,
           vehicleSeat: null,
           turretId: null,
+          inMatch: p.inMatch !== false,
+          micActive: Boolean(p.micActive),
         };
         this.players.set(this.playerId, initialRecord);
 
@@ -619,6 +665,8 @@ export class StaticRelayTransport {
             teamSize: p.teamSize,
             scoreLimit: this.scoreLimit,
             botFill: p.botFill,
+            inMatch: initialRecord.inMatch,
+            micActive: initialRecord.micActive,
           })
         );
 
@@ -672,10 +720,13 @@ export class StaticRelayTransport {
     conn.connect(0);
   }
 
-  private finalizeJoin() {
-    if (this.joinedEmitted) return;
+  private finalizeJoin(force = false) {
+    if (this.joinedEmitted && !force) return;
     this.joinedEmitted = true;
     const self = this.players.get(this.playerId);
+    const visibleHistory = this.chatHistory.filter(
+      (m) => m.channel !== 'team' || m.senderTeam === (self?.team || 'blue')
+    );
     const info: JoinedRoomInfo = {
       playerId: this.playerId,
       team: self?.team || 'blue',
@@ -689,6 +740,7 @@ export class StaticRelayTransport {
       destroyedBarrels: Array.from(this.destroyedBarrels),
       destroyedMounts: Array.from(this.destroyedMounts),
       trenches: this.trenches.slice(),
+      chatHistory: visibleHistory,
     };
     this.callbacks.onJoined?.(info);
     this.emitLocalSnapshot();
@@ -697,7 +749,18 @@ export class StaticRelayTransport {
     }
   }
 
+  private getCommsPeers(): CommsPeerInfo[] {
+    return Array.from(this.players.values()).map((p) => ({
+      id: p.id,
+      username: p.username,
+      team: p.team,
+      inMatch: p.inMatch !== false,
+      micActive: Boolean(p.micActive),
+    }));
+  }
+
   private emitLocalSnapshot() {
+    const all = Array.from(this.players.values());
     const snapshot: RoomSnapshotMsg = {
       type: 'room_snapshot',
       roomId: this.roomId,
@@ -711,7 +774,8 @@ export class StaticRelayTransport {
       winnerName: this.winnerName,
       zombieWave: this.zombieWave,
       timeRemaining: this.timeRemaining,
-      players: Array.from(this.players.values()),
+      players: all.filter((p) => p.inMatch !== false),
+      commsPeers: this.getCommsPeers(),
       vehicles: Array.from(this.vehicles.values()),
     };
     this.callbacks.onSnapshot?.(snapshot);
@@ -719,6 +783,7 @@ export class StaticRelayTransport {
 
   private publishSnapshot() {
     if (!this.conn?.connected) return;
+    const all = Array.from(this.players.values());
     this.conn.publish(
       this.getRoomTopic(),
       JSON.stringify({
@@ -735,7 +800,8 @@ export class StaticRelayTransport {
         winnerName: this.winnerName,
         zombieWave: this.zombieWave,
         timeRemaining: this.timeRemaining,
-        players: Array.from(this.players.values()),
+        players: all.filter((p) => p.inMatch !== false),
+        commsPeers: this.getCommsPeers(),
         vehicles: Array.from(this.vehicles.values()),
       })
     );
@@ -743,15 +809,20 @@ export class StaticRelayTransport {
 
   private publishDirectoryEntry(clear = false) {
     if (!this.conn?.connected) return;
+    if (this.roomId === 'LOBBY-LOUNGE' || this.roomId.startsWith('LOUNGE-')) return;
     if (clear) {
       this.conn.publish(this.getDirTopic(), '', true);
       return;
     }
     let blueCount = 0;
     let redCount = 0;
+    let combatCount = 0;
     for (const p of this.players.values()) {
-      if (p.team === 'blue') blueCount++;
-      else redCount++;
+      if (p.inMatch !== false) {
+        combatCount++;
+        if (p.team === 'blue') blueCount++;
+        else redCount++;
+      }
     }
     const maxHumans = this.matchMode === 'zombies' ? Math.max(4, this.teamSize) : this.teamSize * 2;
     const summary: StoredDirEntry = {
@@ -761,7 +832,7 @@ export class StaticRelayTransport {
       teamSize: this.teamSize,
       scoreLimit: this.scoreLimit,
       botFill: this.botFill,
-      humanCount: this.players.size,
+      humanCount: combatCount > 0 ? combatCount : this.players.size,
       blueCount,
       redCount,
       maxHumans,
@@ -883,7 +954,11 @@ export class StaticRelayTransport {
         vehicleId: null,
         vehicleSeat: null,
         turretId: null,
+        inMatch: msg.inMatch !== false,
+        micActive: Boolean(msg.micActive),
       };
+      rec.inMatch = msg.inMatch !== false;
+      if (msg.micActive !== undefined) rec.micActive = Boolean(msg.micActive);
       rec.lastSeenAt = now;
       this.players.set(senderId, rec);
 
@@ -910,6 +985,7 @@ export class StaticRelayTransport {
             destroyedBarrels: Array.from(this.destroyedBarrels),
             destroyedMounts: Array.from(this.destroyedMounts),
             trenches: this.trenches,
+            chatHistory: this.chatHistory.filter((m) => m.channel !== 'team' || m.senderTeam === rec.team),
           })
         );
         this.publishSnapshot();
@@ -960,6 +1036,9 @@ export class StaticRelayTransport {
       if (Array.isArray(msg.trenches)) {
         this.trenches = msg.trenches;
       }
+      if (Array.isArray(msg.chatHistory)) {
+        this.chatHistory = msg.chatHistory;
+      }
 
       if (this.joinWaitTimer !== null) {
         window.clearTimeout(this.joinWaitTimer);
@@ -989,15 +1068,28 @@ export class StaticRelayTransport {
       this.winnerName = msg.winnerName ?? null;
       this.zombieWave = Number(msg.zombieWave) || 1;
       this.timeRemaining = Number(msg.timeRemaining) || 0;
+      if (Array.isArray(msg.commsPeers)) {
+        for (const cp of msg.commsPeers as CommsPeerInfo[]) {
+          if (!cp?.id || cp.id === this.playerId) continue;
+          const prev = this.players.get(cp.id);
+          if (prev) {
+            prev.username = cp.username;
+            prev.team = cp.team;
+            prev.inMatch = cp.inMatch;
+            prev.micActive = cp.micActive;
+            prev.lastSeenAt = now;
+          }
+        }
+      }
       if (Array.isArray(msg.players)) {
-        const seenIds = new Set<string>();
         for (const p of msg.players as RelayPlayerRecord[]) {
           if (!p?.id) continue;
-          seenIds.add(p.id);
           if (p.id !== this.playerId) {
             const prev = this.players.get(p.id);
             this.players.set(p.id, {
               ...p,
+              inMatch: p.inMatch !== false,
+              micActive: prev?.micActive ?? p.micActive ?? false,
               joinOrderKey: p.joinOrderKey || prev?.joinOrderKey || `5:${p.id}`,
               lastSeenAt: now,
             });
@@ -1017,6 +1109,40 @@ export class StaticRelayTransport {
         }
       }
       this.callbacks.onSnapshot?.(msg as RoomSnapshotMsg);
+      return;
+    }
+
+    if (msg.type === 'comms_meta') {
+      if (!senderId || senderId === this.playerId) return;
+      const p = this.players.get(senderId);
+      if (p) {
+        if (msg.username !== undefined) p.username = String(msg.username).slice(0, 18);
+        if (msg.team === 'blue' || msg.team === 'red') p.team = msg.team;
+        if (msg.inMatch !== undefined) p.inMatch = Boolean(msg.inMatch);
+        if (msg.micActive !== undefined) p.micActive = Boolean(msg.micActive);
+        p.lastSeenAt = now;
+        this.emitLocalSnapshot();
+      }
+      return;
+    }
+
+    if (msg.type === 'remote_chat') {
+      const self = this.players.get(this.playerId);
+      const chatMsg = msg as unknown as ChatMessage;
+      if (chatMsg.channel === 'team' && self && chatMsg.senderTeam !== self.team) {
+        return;
+      }
+      if (!this.chatHistory.some((m) => m.id === chatMsg.id)) {
+        this.chatHistory.push(chatMsg);
+        if (this.chatHistory.length > 50) this.chatHistory.shift();
+      }
+      this.callbacks.onRemoteChat?.(chatMsg);
+      return;
+    }
+
+    if (msg.type === 'rtc_signal') {
+      if (msg.targetId !== this.playerId || msg.fromId === this.playerId) return;
+      this.callbacks.onRtcSignal?.(msg as unknown as RtcSignalMsg);
       return;
     }
 
@@ -1557,6 +1683,68 @@ export class StaticRelayTransport {
     this.conn?.publish(
       this.getRoomTopic(),
       JSON.stringify({ type: 'trench_dig', playerId: this.playerId, ...t })
+    );
+  }
+
+  public sendCommsMeta(meta: {
+    username?: string;
+    team?: TeamId;
+    inMatch?: boolean;
+    micActive?: boolean;
+  }) {
+    const self = this.players.get(this.playerId);
+    if (self) {
+      if (meta.username !== undefined) self.username = meta.username.slice(0, 18);
+      if (meta.team !== undefined) self.team = meta.team;
+      if (meta.inMatch !== undefined) self.inMatch = meta.inMatch;
+      if (meta.micActive !== undefined) self.micActive = meta.micActive;
+    }
+    this.emitLocalSnapshot();
+    this.conn?.publish(
+      this.getRoomTopic(),
+      JSON.stringify({ type: 'comms_meta', playerId: this.playerId, ...meta })
+    );
+  }
+
+  public sendChat(text: string, channel: ChatChannel = 'room') {
+    const now = Date.now();
+    if (now - this.lastChatAt < 300) return;
+    const cleanText = String(text || '')
+      .replace(/[\u0000-\u001F\u007F]/g, ' ')
+      .trim()
+      .slice(0, 240);
+    if (!cleanText) return;
+    this.lastChatAt = now;
+    const self = this.players.get(this.playerId);
+    const ch: ChatChannel =
+      channel === 'team' ? 'team' : this.roomId === 'LOBBY-LOUNGE' ? 'lounge' : 'room';
+    const chatMsg: ChatMessage = {
+      id: `c-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      roomId: this.roomId,
+      senderId: this.playerId,
+      senderName: self?.username || this.joinParams?.username || 'Vanguard',
+      senderTeam: self?.team || this.joinParams?.team || 'blue',
+      channel: ch,
+      text: cleanText,
+      timestamp: now,
+    };
+    this.chatHistory.push(chatMsg);
+    if (this.chatHistory.length > 50) this.chatHistory.shift();
+    this.callbacks.onRemoteChat?.(chatMsg);
+    this.conn?.publish(this.getRoomTopic(), JSON.stringify({ type: 'remote_chat', ...chatMsg }));
+  }
+
+  public sendRtcSignal(targetId: string, signalType: 'offer' | 'answer' | 'ice', payload: unknown) {
+    if (!this.conn?.connected || !targetId) return;
+    this.conn.publish(
+      this.getRoomTopic(),
+      JSON.stringify({
+        type: 'rtc_signal',
+        fromId: this.playerId,
+        targetId,
+        signalType,
+        payload,
+      })
     );
   }
 

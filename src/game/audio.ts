@@ -1020,6 +1020,28 @@ class SoundEngine {
     osc.stop(now + 0.13);
   }
 
+  public playSteelTargetHit(zone: 'head' | 'bullseye' | 'body', volumeScale = 0.85) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const baseFreq = zone === 'head' ? 1480 : zone === 'bullseye' ? 1180 : 760;
+    const freqs = [baseFreq, baseFreq * 1.49, baseFreq * 2.08];
+    const dur = zone === 'head' ? 0.34 : zone === 'bullseye' ? 0.28 : 0.19;
+    for (let i = 0; i < freqs.length; i++) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = i === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freqs[i] * (0.985 + Math.random() * 0.03), now);
+      const amp = (i === 0 ? 0.11 : i === 1 ? 0.06 : 0.035) * volumeScale;
+      gain.gain.setValueAtTime(amp, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur / (1 + i * 0.25));
+      osc.connect(gain);
+      gain.connect(this.out());
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    }
+  }
+
   public playBarrelHiss(volumeScale = 0.6) {
     const ctx = this.ensureContext();
     if (!ctx || !this.noiseBuffer) return;

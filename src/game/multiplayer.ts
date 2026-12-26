@@ -1,4 +1,14 @@
-import { MapId, MatchMode, MultiplayerRoomSummary, TeamId, WeaponId } from './types';
+import {
+  ChatChannel,
+  ChatMessage,
+  CommsPeerInfo,
+  MapId,
+  MatchMode,
+  MultiplayerRoomSummary,
+  RtcSignalMsg,
+  TeamId,
+  WeaponId,
+} from './types';
 import { probeStaticRelayRooms, StaticRelayTransport } from './staticRelay';
 
 const MP_SERVER_STORAGE_KEY = 'vanguard_mp_server_url_v1';
@@ -121,6 +131,7 @@ export interface RoomSnapshotMsg {
   zombieWave?: number;
   timeRemaining: number;
   players: RemoteHumanState[];
+  commsPeers?: CommsPeerInfo[];
   vehicles?: RemoteVehicleState[];
 }
 
@@ -137,6 +148,7 @@ export interface JoinedRoomInfo {
   destroyedBarrels?: string[];
   destroyedMounts?: string[];
   trenches?: Array<{ x: number; y: number; z: number; yaw: number }>;
+  chatHistory?: ChatMessage[];
 }
 
 export interface RemoteFireMsg {
@@ -241,6 +253,8 @@ export interface MultiplayerCallbacks {
   onRemoteMountRepair?: (msg: RemoteMountRepairMsg) => void;
   onRemoteBeltPickup?: (msg: RemoteBeltPickupMsg) => void;
   onRemoteTrenchDig?: (msg: RemoteTrenchDigMsg) => void;
+  onRemoteChat?: (msg: ChatMessage) => void;
+  onRtcSignal?: (msg: RtcSignalMsg) => void;
   onConnectionChange?: (
     connected: boolean,
     status: MultiplayerStatus,
@@ -291,6 +305,7 @@ export class MultiplayerClient {
   public pingMs: number | null = null;
   public backendMode: 'node-ws' | 'static-relay' = 'node-ws';
   private callbacks: MultiplayerCallbacks = {};
+  private subscribers = new Set<MultiplayerCallbacks>();
   private pendingJoin: {
     type: 'join';
     roomId: string;
@@ -303,6 +318,8 @@ export class MultiplayerClient {
     botFill: boolean;
     weaponId: WeaponId;
     resetIfEnded?: boolean;
+    inMatch?: boolean;
+    micActive?: boolean;
   } | null = null;
   private manualDisconnect = false;
   private reconnectTimer: number | null = null;
@@ -315,8 +332,31 @@ export class MultiplayerClient {
     return this.relay ? this.relay.playerId : this._wsPlayerId;
   }
 
+  public get currentRoomId(): string | null {
+    return this.pendingJoin?.roomId ?? null;
+  }
+
   public setCallbacks(cb: MultiplayerCallbacks) {
     this.callbacks = cb;
+  }
+
+  public subscribe(listener: MultiplayerCallbacks): () => void {
+    this.subscribers.add(listener);
+    return () => {
+      this.subscribers.delete(listener);
+    };
+  }
+
+  private dispatch<K extends keyof MultiplayerCallbacks>(
+    key: K,
+    ...args: Parameters<NonNullable<MultiplayerCallbacks[K]>>
+  ) {
+    const primary = this.callbacks[key] as ((...a: any[]) => void) | undefined;
+    primary?.(...args);
+    for (const sub of this.subscribers) {
+      const fn = sub[key] as ((...a: any[]) => void) | undefined;
+      fn?.(...args);
+    }
   }
 
   private clearTimers() {
@@ -333,7 +373,7 @@ export class MultiplayerClient {
   private emitStatus(connected: boolean, status: MultiplayerStatus) {
     this.connected = connected;
     this.status = status;
-    this.callbacks.onConnectionChange?.(connected, status, this.pingMs, this.backendMode);
+    this.dispatch('onConnectionChange', connected, status, this.pingMs, this.backendMode);
   }
 
   public connectAndJoin(params: {
@@ -347,6 +387,8 @@ export class MultiplayerClient {
     botFill: boolean;
     weaponId: WeaponId;
     resetIfEnded?: boolean;
+    inMatch?: boolean;
+    micActive?: boolean;
   }) {
     this.manualDisconnect = false;
     this.consecutiveFailures = 0;
@@ -361,7 +403,11 @@ export class MultiplayerClient {
         this.relay = null;
       }
       this.backendMode = 'node-ws';
-      this.openSocket(false);
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify(this.pendingJoin));
+      } else if (!this.ws || this.ws.readyState !== WebSocket.CONNECTING) {
+        this.openSocket(false);
+      }
       return;
     }
 
@@ -402,6 +448,8 @@ export class MultiplayerClient {
     botFill: boolean;
     weaponId: WeaponId;
     resetIfEnded?: boolean;
+    inMatch?: boolean;
+    micActive?: boolean;
   }) {
     this.clearTimers();
     if (this.ws) {
@@ -414,15 +462,30 @@ export class MultiplayerClient {
     }
     this.backendMode = 'static-relay';
     cachedOriginBackend = { mode: 'static-relay', checkedAt: Date.now() };
-    this.relay = new StaticRelayTransport();
+    if (!this.relay) {
+      this.relay = new StaticRelayTransport();
+    }
     this.relay.setCallbacks({
-      ...this.callbacks,
+      onJoined: (info) => this.dispatch('onJoined', info),
+      onSnapshot: (snap) => this.dispatch('onSnapshot', snap),
+      onRemoteFire: (m) => this.dispatch('onRemoteFire', m),
+      onRemoteDamage: (m) => this.dispatch('onRemoteDamage', m),
+      onRemoteAirstrike: (m) => this.dispatch('onRemoteAirstrike', m),
+      onRemoteGrenade: (m) => this.dispatch('onRemoteGrenade', m),
+      onRemoteWallDamage: (m) => this.dispatch('onRemoteWallDamage', m),
+      onRemoteBarrelDamage: (m) => this.dispatch('onRemoteBarrelDamage', m),
+      onRemoteMountDestroy: (m) => this.dispatch('onRemoteMountDestroy', m),
+      onRemoteMountRepair: (m) => this.dispatch('onRemoteMountRepair', m),
+      onRemoteBeltPickup: (m) => this.dispatch('onRemoteBeltPickup', m),
+      onRemoteTrenchDig: (m) => this.dispatch('onRemoteTrenchDig', m),
+      onRemoteChat: (m) => this.dispatch('onRemoteChat', m),
+      onRtcSignal: (m) => this.dispatch('onRtcSignal', m),
       onConnectionChange: (connected, status, pingMs) => {
         this.connected = connected;
         this.status = status;
         this.pingMs = pingMs;
         this.backendMode = 'static-relay';
-        this.callbacks.onConnectionChange?.(connected, status, pingMs, 'static-relay');
+        this.dispatch('onConnectionChange', connected, status, pingMs, 'static-relay');
       },
     });
     this.relay.connectAndJoin(params);
@@ -475,7 +538,7 @@ export class MultiplayerClient {
         if (msg.type === 'pong') {
           if (this.lastPingSentAt > 0) {
             this.pingMs = Math.max(1, Math.round(performance.now() - this.lastPingSentAt));
-            this.callbacks.onConnectionChange?.(true, 'connected', this.pingMs, 'node-ws');
+            this.dispatch('onConnectionChange', true, 'connected', this.pingMs, 'node-ws');
           }
           return;
         }
@@ -483,29 +546,33 @@ export class MultiplayerClient {
           this._wsPlayerId = msg.playerId;
         } else if (msg.type === 'joined') {
           this._wsPlayerId = msg.playerId;
-          this.callbacks.onJoined?.(msg as JoinedRoomInfo);
+          this.dispatch('onJoined', msg as JoinedRoomInfo);
         } else if (msg.type === 'room_snapshot') {
-          this.callbacks.onSnapshot?.(msg as RoomSnapshotMsg);
+          this.dispatch('onSnapshot', msg as RoomSnapshotMsg);
         } else if (msg.type === 'remote_fire') {
-          this.callbacks.onRemoteFire?.(msg as RemoteFireMsg);
+          this.dispatch('onRemoteFire', msg as RemoteFireMsg);
         } else if (msg.type === 'remote_damage') {
-          this.callbacks.onRemoteDamage?.(msg as RemoteDamageMsg);
+          this.dispatch('onRemoteDamage', msg as RemoteDamageMsg);
         } else if (msg.type === 'remote_airstrike') {
-          this.callbacks.onRemoteAirstrike?.(msg as RemoteAirstrikeMsg);
+          this.dispatch('onRemoteAirstrike', msg as RemoteAirstrikeMsg);
         } else if (msg.type === 'remote_grenade') {
-          this.callbacks.onRemoteGrenade?.(msg as RemoteGrenadeMsg);
+          this.dispatch('onRemoteGrenade', msg as RemoteGrenadeMsg);
         } else if (msg.type === 'remote_wall_damage') {
-          this.callbacks.onRemoteWallDamage?.(msg as RemoteWallDamageMsg);
+          this.dispatch('onRemoteWallDamage', msg as RemoteWallDamageMsg);
         } else if (msg.type === 'remote_barrel_damage') {
-          this.callbacks.onRemoteBarrelDamage?.(msg as RemoteBarrelDamageMsg);
+          this.dispatch('onRemoteBarrelDamage', msg as RemoteBarrelDamageMsg);
         } else if (msg.type === 'remote_mount_destroy') {
-          this.callbacks.onRemoteMountDestroy?.(msg as RemoteMountDestroyMsg);
+          this.dispatch('onRemoteMountDestroy', msg as RemoteMountDestroyMsg);
         } else if (msg.type === 'remote_mount_repair') {
-          this.callbacks.onRemoteMountRepair?.(msg as RemoteMountRepairMsg);
+          this.dispatch('onRemoteMountRepair', msg as RemoteMountRepairMsg);
         } else if (msg.type === 'remote_belt_pickup') {
-          this.callbacks.onRemoteBeltPickup?.(msg as RemoteBeltPickupMsg);
+          this.dispatch('onRemoteBeltPickup', msg as RemoteBeltPickupMsg);
         } else if (msg.type === 'remote_trench_dig') {
-          this.callbacks.onRemoteTrenchDig?.(msg as RemoteTrenchDigMsg);
+          this.dispatch('onRemoteTrenchDig', msg as RemoteTrenchDigMsg);
+        } else if (msg.type === 'remote_chat') {
+          this.dispatch('onRemoteChat', msg as ChatMessage);
+        } else if (msg.type === 'rtc_signal') {
+          this.dispatch('onRtcSignal', msg as RtcSignalMsg);
         }
       } catch {
         // Ignore malformed packets
@@ -709,6 +776,47 @@ export class MultiplayerClient {
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'trench_dig', x, y, z, yaw }));
+    }
+  }
+
+  public sendCommsMeta(meta: {
+    username?: string;
+    team?: TeamId;
+    inMatch?: boolean;
+    micActive?: boolean;
+  }) {
+    if (this.pendingJoin) {
+      if (meta.username !== undefined) this.pendingJoin.username = meta.username;
+      if (meta.team !== undefined) this.pendingJoin.team = meta.team;
+      if (meta.inMatch !== undefined) this.pendingJoin.inMatch = meta.inMatch;
+      if (meta.micActive !== undefined) this.pendingJoin.micActive = meta.micActive;
+    }
+    if (this.relay) {
+      this.relay.sendCommsMeta(meta);
+      return;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'comms_meta', ...meta }));
+    }
+  }
+
+  public sendChat(text: string, channel: ChatChannel = 'room') {
+    if (this.relay) {
+      this.relay.sendChat(text, channel);
+      return;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'chat', text, channel }));
+    }
+  }
+
+  public sendRtcSignal(targetId: string, signalType: 'offer' | 'answer' | 'ice', payload: unknown) {
+    if (this.relay) {
+      this.relay.sendRtcSignal(targetId, signalType, payload);
+      return;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'rtc_signal', targetId, signalType, payload }));
     }
   }
 

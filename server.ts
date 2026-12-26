@@ -42,6 +42,20 @@ interface RoomPlayer {
   vehicleId: string | null;
   vehicleSeat: number | null;
   turretId: string | null;
+  inMatch: boolean;
+  micActive: boolean;
+  lastChatAt: number;
+}
+
+interface RoomChatMessage {
+  id: string;
+  roomId: string;
+  senderId: string;
+  senderName: string;
+  senderTeam: 'blue' | 'red';
+  channel: 'room' | 'team' | 'lounge';
+  text: string;
+  timestamp: number;
 }
 
 interface RoomVehicleState {
@@ -83,6 +97,7 @@ interface MultiplayerRoom {
   destroyedBarrels: Set<string>;
   destroyedMounts: Set<string>;
   trenches: RoomTrench[];
+  chatHistory: RoomChatMessage[];
   createdAt: number;
 }
 
@@ -252,29 +267,35 @@ async function startServer() {
 
   // API: Active Multiplayer Rooms
   app.get('/api/rooms', (_req, res) => {
-    const list = Array.from(rooms.values()).map((r) => {
-      let blueCount = 0;
-      let redCount = 0;
-      for (const pl of r.players.values()) {
-        if (pl.team === 'red') redCount += 1;
-        else blueCount += 1;
-      }
-      return {
-        roomId: r.roomId,
-        mapId: r.mapId,
-        matchMode: r.matchMode,
-        teamSize: r.teamSize,
-        scoreLimit: r.scoreLimit,
-        botFill: r.botFill,
-        humanCount: r.players.size,
-        blueCount,
-        redCount,
-        maxHumans: 20,
-        blueScore: r.blueScore,
-        redScore: r.redScore,
-        zombieWave: r.zombieWave,
-      };
-    });
+    const list = Array.from(rooms.values())
+      .filter((r) => r.roomId !== 'LOBBY-LOUNGE' && !r.roomId.startsWith('LOUNGE-'))
+      .map((r) => {
+        let blueCount = 0;
+        let redCount = 0;
+        let activeCombatants = 0;
+        for (const pl of r.players.values()) {
+          if (pl.inMatch) {
+            activeCombatants += 1;
+            if (pl.team === 'red') redCount += 1;
+            else blueCount += 1;
+          }
+        }
+        return {
+          roomId: r.roomId,
+          mapId: r.mapId,
+          matchMode: r.matchMode,
+          teamSize: r.teamSize,
+          scoreLimit: r.scoreLimit,
+          botFill: r.botFill,
+          humanCount: activeCombatants > 0 ? activeCombatants : r.players.size,
+          blueCount,
+          redCount,
+          maxHumans: 20,
+          blueScore: r.blueScore,
+          redScore: r.redScore,
+          zombieWave: r.zombieWave,
+        };
+      });
     res.json({ rooms: list });
   });
 
@@ -302,26 +323,36 @@ async function startServer() {
   };
 
   const broadcastSnapshot = (room: MultiplayerRoom) => {
-    const players = Array.from(room.players.values()).map((p) => ({
+    const allPlayers = Array.from(room.players.values());
+    const players = allPlayers
+      .filter((p) => p.inMatch)
+      .map((p) => ({
+        id: p.id,
+        username: p.username,
+        team: p.team,
+        weaponId: p.weaponId,
+        gunGameTier: p.gunGameTier,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        yaw: p.yaw,
+        pitch: p.pitch,
+        vx: p.vx,
+        vz: p.vz,
+        health: p.health,
+        alive: p.alive,
+        kills: p.kills,
+        deaths: p.deaths,
+        vehicleId: p.vehicleId,
+        vehicleSeat: p.vehicleSeat,
+        turretId: p.turretId,
+      }));
+    const commsPeers = allPlayers.map((p) => ({
       id: p.id,
       username: p.username,
       team: p.team,
-      weaponId: p.weaponId,
-      gunGameTier: p.gunGameTier,
-      x: p.x,
-      y: p.y,
-      z: p.z,
-      yaw: p.yaw,
-      pitch: p.pitch,
-      vx: p.vx,
-      vz: p.vz,
-      health: p.health,
-      alive: p.alive,
-      kills: p.kills,
-      deaths: p.deaths,
-      vehicleId: p.vehicleId,
-      vehicleSeat: p.vehicleSeat,
-      turretId: p.turretId,
+      inMatch: p.inMatch,
+      micActive: p.micActive,
     }));
     const vehicles = Array.from(room.vehicles.values());
     broadcastRoom(room, {
@@ -338,6 +369,7 @@ async function startServer() {
       zombieWave: room.zombieWave,
       timeRemaining: room.timeRemaining,
       players,
+      commsPeers,
       vehicles,
     });
   };
@@ -404,20 +436,29 @@ async function startServer() {
       }
 
       if (msg.type === 'join') {
-        if (currentRoom) {
+        const roomId =
+          String(msg.roomId || 'ALPHA-1')
+            .trim()
+            .toUpperCase()
+            .replace(/[^A-Z0-9\-_]/g, '')
+            .slice(0, 16) || 'ALPHA-1';
+        const joiningInMatch = msg.inMatch !== false;
+        const joiningMicActive = Boolean(msg.micActive);
+        const sameRoomReuse = currentRoom && currentRoom.roomId === roomId ? currentRoom.players.get(clientId) : null;
+
+        if (currentRoom && !sameRoomReuse) {
           removePlayerFromVehicleSeats(currentRoom, clientId);
           currentRoom.players.delete(clientId);
           broadcastSnapshot(currentRoom);
+          if (currentRoom.players.size === 0) {
+            rooms.delete(currentRoom.roomId);
+          }
         }
-        const roomId = String(msg.roomId || 'ALPHA-1')
-          .trim()
-          .toUpperCase()
-          .replace(/[^A-Z0-9\-_]/g, '')
-          .slice(0, 16) || 'ALPHA-1';
 
         let room = rooms.get(roomId);
         if (
           room &&
+          joiningInMatch &&
           (room.winnerName ||
             room.timeRemaining <= 0 ||
             (msg.resetIfEnded && (room.blueScore >= room.scoreLimit || room.redScore >= room.scoreLimit)))
@@ -472,6 +513,7 @@ async function startServer() {
             destroyedBarrels: new Set(),
             destroyedMounts: new Set(),
             trenches: [],
+            chatHistory: [],
             createdAt: Date.now(),
           };
           rooms.set(roomId, room);
@@ -483,31 +525,50 @@ async function startServer() {
           room.mapId === 'killhouse' || room.mapId === 'metro' || room.mapId === 'rooftop';
         const spawnZ =
           room.mapId === 'island' ? 420 : isSmallInfantryMap ? 48 : 140;
-        const player: RoomPlayer = {
-          id: clientId,
-          ws,
-          username: sanitizeUsername(msg.username),
-          team,
-          weaponId: String(msg.weaponId || 'm4a1'),
-          gunGameTier: 0,
-          x: 0,
-          y: 0,
-          z: team === 'blue' ? spawnZ : -spawnZ,
-          yaw: team === 'blue' ? 0 : Math.PI,
-          pitch: 0,
-          vx: 0,
-          vz: 0,
-          health: 100,
-          alive: true,
-          kills: 0,
-          deaths: 0,
-          vehicleId: null,
-          vehicleSeat: null,
-          turretId: null,
-        };
+        const player: RoomPlayer = sameRoomReuse
+          ? Object.assign(sameRoomReuse, {
+              username: sanitizeUsername(msg.username),
+              team,
+              weaponId: String(msg.weaponId || sameRoomReuse.weaponId || 'm4a1'),
+              inMatch: joiningInMatch,
+              micActive: msg.micActive !== undefined ? joiningMicActive : sameRoomReuse.micActive,
+              health: joiningInMatch ? 100 : sameRoomReuse.health,
+              alive: true,
+              vehicleId: null,
+              vehicleSeat: null,
+            })
+          : {
+              id: clientId,
+              ws,
+              username: sanitizeUsername(msg.username),
+              team,
+              weaponId: String(msg.weaponId || 'm4a1'),
+              gunGameTier: 0,
+              x: 0,
+              y: 0,
+              z: team === 'blue' ? spawnZ : -spawnZ,
+              yaw: team === 'blue' ? 0 : Math.PI,
+              pitch: 0,
+              vx: 0,
+              vz: 0,
+              health: 100,
+              alive: true,
+              kills: 0,
+              deaths: 0,
+              vehicleId: null,
+              vehicleSeat: null,
+              turretId: null,
+              inMatch: joiningInMatch,
+              micActive: joiningMicActive,
+              lastChatAt: 0,
+            };
 
         room.players.set(clientId, player);
         currentRoom = room;
+
+        const visibleHistory = room.chatHistory.filter(
+          (m) => m.channel !== 'team' || m.senderTeam === team
+        );
 
         ws.send(
           JSON.stringify({
@@ -524,6 +585,7 @@ async function startServer() {
             destroyedBarrels: Array.from(room.destroyedBarrels),
             destroyedMounts: Array.from(room.destroyedMounts),
             trenches: room.trenches,
+            chatHistory: visibleHistory,
           })
         );
         broadcastSnapshot(room);
@@ -533,6 +595,88 @@ async function startServer() {
       if (!currentRoom) return;
       const self = currentRoom.players.get(clientId);
       if (!self) return;
+
+      if (msg.type === 'comms_meta') {
+        if (msg.username !== undefined) {
+          self.username = sanitizeUsername(msg.username);
+        }
+        if (msg.team === 'blue' || msg.team === 'red') {
+          self.team = currentRoom.matchMode === 'zombies' ? 'blue' : msg.team;
+        }
+        if (msg.inMatch !== undefined) {
+          self.inMatch = Boolean(msg.inMatch);
+          if (!self.inMatch) {
+            removePlayerFromVehicleSeats(currentRoom, clientId);
+            self.vehicleId = null;
+            self.vehicleSeat = null;
+            self.turretId = null;
+          }
+        }
+        if (msg.micActive !== undefined) {
+          self.micActive = Boolean(msg.micActive);
+        }
+        broadcastSnapshot(currentRoom);
+        return;
+      }
+
+      if (msg.type === 'chat') {
+        const now = Date.now();
+        if (now - self.lastChatAt < 320) return;
+        const cleanText = String(msg.text || '')
+          .replace(/[\u0000-\u001F\u007F]/g, ' ')
+          .trim()
+          .slice(0, 240);
+        if (!cleanText) return;
+        self.lastChatAt = now;
+        const channel: 'room' | 'team' | 'lounge' =
+          msg.channel === 'team' ? 'team' : currentRoom.roomId === 'LOBBY-LOUNGE' ? 'lounge' : 'room';
+        const chatMsg: RoomChatMessage = {
+          id: `c-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          roomId: currentRoom.roomId,
+          senderId: clientId,
+          senderName: self.username,
+          senderTeam: self.team,
+          channel,
+          text: cleanText,
+          timestamp: now,
+        };
+        currentRoom.chatHistory.push(chatMsg);
+        if (currentRoom.chatHistory.length > 50) {
+          currentRoom.chatHistory.shift();
+        }
+        const packet = JSON.stringify({ type: 'remote_chat', ...chatMsg });
+        for (const pl of currentRoom.players.values()) {
+          if (channel === 'team' && pl.team !== self.team) continue;
+          if (pl.ws.readyState === WebSocket.OPEN) {
+            pl.ws.send(packet);
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'rtc_signal') {
+        const targetId = String(msg.targetId || '');
+        const signalType = msg.signalType;
+        if (
+          !targetId ||
+          (signalType !== 'offer' && signalType !== 'answer' && signalType !== 'ice')
+        ) {
+          return;
+        }
+        const target = currentRoom.players.get(targetId);
+        if (target && target.ws.readyState === WebSocket.OPEN) {
+          target.ws.send(
+            JSON.stringify({
+              type: 'rtc_signal',
+              fromId: clientId,
+              targetId,
+              signalType,
+              payload: msg.payload ?? null,
+            })
+          );
+        }
+        return;
+      }
 
       if (msg.type === 'state') {
         self.x = Number(msg.x) || 0;

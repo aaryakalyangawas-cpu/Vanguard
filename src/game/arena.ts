@@ -80,6 +80,15 @@ export const MAPS: Record<MapId, MapInfo> = {
     zones: ['North Chiller Deck', 'Central Helideck Plaza', 'South Penthouse Terrace'],
     infantryOnly: true,
   },
+  range: {
+    id: 'range',
+    name: 'Tactical Gun Range',
+    environment: 'Daylight Proving Ground',
+    sizeLabel: '260×280m · All 50 Weapons',
+    description: 'Open-air training complex with covered firing bays, 25–200m ballistic lanes, moving rail targets, CQB shoot-house, and an armor test bay.',
+    zones: ['CQB Shoot-House', 'Ballistic Firing Lanes', 'Armor Test Bay'],
+    rangeOnly: true,
+  },
 };
 
 export const MAP_ORDER: MapId[] = [
@@ -260,6 +269,29 @@ export interface ArenaAtmosphere {
   hemiIntensity: number;
 }
 
+export interface RangeTargetNode {
+  id: string;
+  kind: 'silhouette' | 'moving' | 'gong' | 'duel_plate' | 'cqb';
+  distanceM: number;
+  basePos: THREE.Vector3;
+  position: THREE.Vector3;
+  hp: number;
+  maxHp: number;
+  down: boolean;
+  resetTimer: number;
+  hitFlashTimer: number;
+  moveAxis?: 'x';
+  moveAmp?: number;
+  moveSpeed?: number;
+  movePhase?: number;
+  root: THREE.Group;
+  pivot: THREE.Group;
+  hitMeshes: THREE.Object3D[];
+  plateMat: THREE.MeshStandardMaterial;
+  baseColorHex: number;
+  highlightForDrill?: boolean;
+}
+
 export interface ArenaData {
   mapId: MapId;
   rootGroup: THREE.Group;
@@ -279,6 +311,7 @@ export interface ArenaData {
   beltPickups: AmmoBeltNode[];
   mountedMgs: MountedMgNode[];
   vehicles: VehicleNode[];
+  rangeTargets?: RangeTargetNode[];
   halfSize: number;
   infantryOnly?: boolean;
   oceanTextures?: { map: THREE.CanvasTexture; bumpMap: THREE.CanvasTexture };
@@ -308,6 +341,34 @@ function createArsenalSignTexture(team: TeamId): THREE.CanvasTexture {
   ctx.fillStyle = '#fbbf24';
   ctx.font = 'bold 24px monospace';
   ctx.fillText('50 WEAPONS · RESUPPLY [E]', 256, 98);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createRangeSignTexture(
+  title: string,
+  subtitle: string,
+  accentHex = '#fbbf24'
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 160;
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, 512, 160);
+  ctx.strokeStyle = accentHex;
+  ctx.lineWidth = 10;
+  ctx.strokeRect(8, 8, 496, 144);
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = 'bold 76px "Chakra Petch", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, 256, 68);
+  ctx.fillStyle = accentHex;
+  ctx.font = 'bold 28px monospace';
+  ctx.fillText(subtitle, 256, 126);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
@@ -1827,8 +1888,8 @@ export function createTacticalArena(
         rotorRpm: 0,
         turretYaw: 0,
         turretPitch: 0,
-        health: 460,
-        maxHealth: 460,
+        health: 700,
+        maxHealth: 700,
         ammo: 14,
         maxAmmo: 14,
         ammoLabel: 'Hydra-70 Rockets',
@@ -1993,8 +2054,8 @@ export function createTacticalArena(
         rotorRpm: 0,
         turretYaw: 0,
         turretPitch: 0,
-        health: 520,
-        maxHealth: 520,
+        health: 820,
+        maxHealth: 820,
         ammo: 120,
         maxAmmo: 120,
         ammoLabel: '20mm Bushmaster',
@@ -2154,8 +2215,8 @@ export function createTacticalArena(
         rotorRpm: 0,
         turretYaw: 0,
         turretPitch: 0,
-        health: isBuggy ? 220 : 300,
-        maxHealth: isBuggy ? 220 : 300,
+        health: isBuggy ? 360 : 480,
+        maxHealth: isBuggy ? 360 : 480,
         ammo: 200,
         maxAmmo: 200,
         ammoLabel: '.50 Cal MG',
@@ -2325,8 +2386,8 @@ export function createTacticalArena(
       rotorRpm: 0,
       turretYaw: 0,
       turretPitch: 0,
-      health: isHeavy ? 850 : 580,
-      maxHealth: isHeavy ? 850 : 580,
+      health: isHeavy ? 1400 : 950,
+      maxHealth: isHeavy ? 1400 : 950,
       ammo: isHeavy ? 16 : 20,
       maxAmmo: isHeavy ? 16 : 20,
       ammoLabel: isHeavy ? '120mm APHE' : '105mm HE',
@@ -2352,6 +2413,574 @@ export function createTacticalArena(
       seatOffsets: [[0, 2.25, 0.15], [0.55, 2.45, 0.45], [0, 1.72, isHeavy ? 2.15 : 1.85]],
     };
   };
+
+  // =========================================================================
+  // MAP 8: TACTICAL GUN RANGE (260x280m · Daylight Proving Ground · All 50 Weapons)
+  // =========================================================================
+  if (mapId === 'range') {
+    const halfSize = 138;
+    const zones: ArenaZoneInfo[] = [
+      { id: 'A', name: 'CQB Shoot-House', centerX: -54, centerZ: -8, radius: 34, accentHex: '#22D3EE' },
+      { id: 'B', name: 'Ballistic Firing Lanes', centerX: 0, centerZ: -38, radius: 42, accentHex: '#F59E0B' },
+      { id: 'C', name: 'Armor Test Bay', centerX: 56, centerZ: -6, radius: 36, accentHex: '#34D399' },
+    ];
+    const atmosphere: ArenaAtmosphere = {
+      bgColor: 0x8bb6d9,
+      fogColor: 0xb7cfe3,
+      fogDensity: 0.0014,
+      sunColor: 0xfff3d8,
+      sunIntensity: 2.55,
+      sunPos: [110, 155, 95],
+      hemiSky: 0xbfdbfe,
+      hemiGround: 0x5c5346,
+      hemiIntensity: 1.15,
+    };
+
+    rootGroup.add(
+      buildSkyDome(0x2563eb, 0x60a5fa, 0xc8ddf0, atmosphere.sunPos, [1.0, 0.9, 0.72], 0.42, geometries, materials, skyUniformRef)
+    );
+
+    const floorTexSet = createDesertFloorTextures(maxAnisotropy);
+    floorTexSet.map.repeat.set(36, 36);
+    floorTexSet.bumpMap.repeat.set(36, 36);
+    const concreteTexSet = createConcreteWallTextures(maxAnisotropy);
+    const deckTexSet = createSteelDeckTextures(maxAnisotropy);
+    const roadTexSet = createRoadAsphaltTextures(maxAnisotropy);
+    roadTexSet.map.repeat.set(1, 14);
+    roadTexSet.bumpMap.repeat.set(1, 14);
+    textures.push(
+      floorTexSet.map, floorTexSet.bumpMap,
+      concreteTexSet.map, concreteTexSet.bumpMap,
+      deckTexSet.map, deckTexSet.bumpMap,
+      roadTexSet.map, roadTexSet.bumpMap
+    );
+
+    const groundMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        map: floorTexSet.map,
+        bumpMap: floorTexSet.bumpMap,
+        bumpScale: 0.06,
+        color: 0xa69d88,
+        roughness: 0.92,
+        metalness: 0.04,
+      })
+    );
+    const grassLaneMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x5b6e4d, roughness: 0.94, metalness: 0.02 })
+    );
+    const concreteMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        map: concreteTexSet.map,
+        bumpMap: concreteTexSet.bumpMap,
+        bumpScale: 0.04,
+        color: 0xc2c6cc,
+        roughness: 0.82,
+        metalness: 0.08,
+      })
+    );
+    const asphaltMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        map: roadTexSet.map,
+        bumpMap: roadTexSet.bumpMap,
+        bumpScale: 0.03,
+        color: 0x4b5563,
+        roughness: 0.84,
+        metalness: 0.08,
+      })
+    );
+    const canopyMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        map: deckTexSet.map,
+        bumpMap: deckTexSet.bumpMap,
+        bumpScale: 0.03,
+        color: 0x3b4858,
+        roughness: 0.48,
+        metalness: 0.62,
+      })
+    );
+    const steelPostMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x28323e, roughness: 0.44, metalness: 0.72 })
+    );
+    const woodBenchMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x8a6543, roughness: 0.86, metalness: 0.04 })
+    );
+    const plywoodMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xb0895c, roughness: 0.88, metalness: 0.03 })
+    );
+    const dirtBermMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x7b654a, roughness: 0.96, metalness: 0.02 })
+    );
+    const hillMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x677254, roughness: 0.96, metalness: 0.02 })
+    );
+    const stripeMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xf8fafc,
+        roughness: 0.75,
+        metalness: 0.05,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
+    );
+    const rangeLineAmberMat = trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xf59e0b,
+        roughness: 0.7,
+        metalness: 0.06,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
+    );
+    const bullseyeRedMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0x7f1d1d, emissiveIntensity: 0.25, roughness: 0.45, metalness: 0.2 })
+    );
+    const headOrangeMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0xf97316, emissive: 0x431407, emissiveIntensity: 0.15, roughness: 0.4, metalness: 0.55 })
+    );
+    const railSteelMat = trackMat(
+      new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.35, metalness: 0.82 })
+    );
+
+    // Extended outdoor proving ground terrain beyond playable perimeter
+    const terrain = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(1400, 1400)), groundMat);
+    terrain.rotation.x = -Math.PI / 2;
+    terrain.receiveShadow = true;
+    rootGroup.add(terrain);
+    staticRayMeshes.push(terrain);
+
+    // Turf strip covering the main ballistic shooting range (25m to 200m)
+    const rangeTurf = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(52, 212)), grassLaneMat);
+    rangeTurf.rotation.x = -Math.PI / 2;
+    rangeTurf.position.set(0, 0.025, -72);
+    rangeTurf.receiveShadow = true;
+    rootGroup.add(rangeTurf);
+
+    // Concrete firing line apron & side connecting walkways
+    const firingPad = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(58, 0.14, 22)), concreteMat);
+    firingPad.position.set(0, 0.07, 38);
+    firingPad.receiveShadow = true;
+    rootGroup.add(firingPad);
+    staticRayMeshes.push(firingPad);
+
+    const westWalk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(42, 0.1, 10)), asphaltMat);
+    westWalk.position.set(-40, 0.05, 34);
+    westWalk.receiveShadow = true;
+    rootGroup.add(westWalk);
+    const eastWalk = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(42, 0.1, 10)), asphaltMat);
+    eastWalk.position.set(40, 0.05, 34);
+    eastWalk.receiveShadow = true;
+    rootGroup.add(eastWalk);
+
+    // Natural perimeter berm hills (outdoor horizon enclosure — zero floating void wall)
+    const hillSpecs: Array<[number, number, number, number, number]> = [
+      [-155, 16, -90, 68, 34], [-152, 14, 30, 64, 32], [-145, 13, 125, 72, 28],
+      [155, 16, -90, 68, 34], [152, 14, 30, 64, 32], [145, 13, 125, 72, 28],
+      [-70, 20, -210, 90, 42], [20, 24, -220, 110, 48], [100, 18, -205, 86, 38],
+      [-60, 12, 175, 85, 28], [60, 12, 175, 85, 28],
+    ];
+    for (const [hx, hy, hz, rx, h] of hillSpecs) {
+      const mound = new THREE.Mesh(trackGeo(new THREE.ConeGeometry(rx, h, 9)), hillMat);
+      mound.position.set(hx, hy - h * 0.12, hz);
+      mound.scale.set(1.25, 1, 0.78);
+      mound.receiveShadow = true;
+      rootGroup.add(mound);
+    }
+
+    // Playable perimeter safety fence & low jersey barriers
+    addBox(0, 1.0, halfSize - 1, halfSize * 2, 2.0, 1.2, concreteMat);
+    addBox(-halfSize + 1, 1.0, 0, 1.2, 2.0, halfSize * 2, concreteMat);
+    addBox(halfSize - 1, 1.0, 0, 1.2, 2.0, halfSize * 2, concreteMat);
+    // Massive earth backstop berm behind the 200m line
+    addBox(0, 6.5, -176, 130, 13, 14, dirtBermMat);
+    addBox(0, 11.5, -182, 124, 5, 10, hillMat, false);
+
+    // Helper: composite canvas signage board mounted on twin steel posts
+    const addRangeSign = (
+      x: number,
+      yBase: number,
+      z: number,
+      title: string,
+      subtitle: string,
+      w: number,
+      h: number,
+      accentHex = '#fbbf24',
+      yaw = 0
+    ) => {
+      const g = new THREE.Group();
+      g.position.set(x, yBase, z);
+      g.rotation.y = yaw;
+      rootGroup.add(g);
+      const tex = createRangeSignTexture(title, subtitle, accentHex);
+      textures.push(tex);
+      const faceMat = trackMat(new THREE.MeshBasicMaterial({ map: tex }));
+      const board = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(w, h, 0.24)), steelPostMat);
+      board.position.y = h / 2 + 2.2;
+      board.castShadow = true;
+      g.add(board);
+      const face = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(w - 0.16, h - 0.14)), faceMat);
+      face.position.set(0, h / 2 + 2.2, 0.13);
+      g.add(face);
+      const back = face.clone();
+      back.position.z = -0.13;
+      back.rotation.y = Math.PI;
+      g.add(back);
+      for (const px of [-w * 0.36, w * 0.36]) {
+        const post = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.11, 0.13, 2.4 + h * 0.5, 8)), steelPostMat);
+        post.position.set(px, (2.4 + h * 0.5) / 2, 0);
+        post.castShadow = true;
+        g.add(post);
+      }
+    };
+
+    // Covered Firing Bay (South Center, z = 30..44) — 6 shooting benches & overhead steel canopy
+    for (const px of [-24, -12, 0, 12, 24]) {
+      for (const pz of [30.5, 43.5]) {
+        addBox(px, 2.45, pz, 0.42, 4.9, 0.42, steelPostMat);
+      }
+    }
+    const canopyRoof = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(52, 0.36, 15.6)), canopyMat);
+    canopyRoof.position.set(0, 5.05, 37);
+    canopyRoof.castShadow = true;
+    canopyRoof.receiveShadow = true;
+    rootGroup.add(canopyRoof);
+    staticRayMeshes.push(canopyRoof);
+
+    // Overhead header banner
+    const baySignTex = createRangeSignTexture('FIRING LINE', '25M — 200M · [I] ALL 50 WEAPONS', '#f59e0b');
+    textures.push(baySignTex);
+    const bayBanner = new THREE.Mesh(
+      trackGeo(new THREE.PlaneGeometry(18, 2.2)),
+      trackMat(new THREE.MeshBasicMaterial({ map: baySignTex, side: THREE.DoubleSide }))
+    );
+    bayBanner.position.set(0, 4.45, 29.0);
+    rootGroup.add(bayBanner);
+
+    // Firing benches & lane dividers along z = 32.8 (player spawns at z = 38 facing north -Z)
+    for (let lane = 0; lane < 6; lane++) {
+      const lx = -17.5 + lane * 7;
+      // Wooden tabletop bench
+      const top = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(2.6, 0.14, 1.05)), woodBenchMat);
+      top.position.set(lx, 0.98, 32.4);
+      top.castShadow = true;
+      top.receiveShadow = true;
+      rootGroup.add(top);
+      staticRayMeshes.push(top);
+      colliders.push({ minX: lx - 1.3, maxX: lx + 1.3, minY: 0, maxY: 1.05, minZ: 31.85, maxZ: 32.95 });
+      for (const legX of [-1.05, 1.05]) {
+        const leg = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.14, 0.92, 0.85)), steelPostMat);
+        leg.position.set(lx + legX, 0.46, 32.4);
+        rootGroup.add(leg);
+      }
+      // Subtle translucent safety divider panel between lanes
+      if (lane < 5) {
+        const divX = lx + 3.5;
+        const div = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.12, 2.1, 2.6)), steelPostMat);
+        div.position.set(divX, 1.05, 32.8);
+        rootGroup.add(div);
+      }
+    }
+
+    // Distance stripes painted across the range floor & side marker signs
+    const distMarkers: Array<{ label: string; z: number; accent: string }> = [
+      { label: '25M', z: 12, accent: '#22d3ee' },
+      { label: '50M', z: -12, accent: '#34d399' },
+      { label: '75M', z: -37, accent: '#fbbf24' },
+      { label: '100M', z: -62, accent: '#f97316' },
+      { label: '150M', z: -112, accent: '#f43f5e' },
+      { label: '200M', z: -162, accent: '#ef4444' },
+    ];
+    for (const dm of distMarkers) {
+      const line = new THREE.Mesh(trackGeo(new THREE.PlaneGeometry(48, 0.36)), dm.label === '100M' || dm.label === '200M' ? rangeLineAmberMat : stripeMat);
+      line.rotation.x = -Math.PI / 2;
+      line.position.set(0, 0.045, dm.z);
+      rootGroup.add(line);
+      addRangeSign(-27, 0, dm.z, dm.label, 'DISTANCE', 3.8, 1.5, dm.accent, 0.25);
+      addRangeSign(27, 0, dm.z, dm.label, 'DISTANCE', 3.8, 1.5, dm.accent, -0.25);
+    }
+
+    // Helper: create reactive composite pop-up target (head + torso + center bullseye)
+    const rangeTargets: RangeTargetNode[] = [];
+    const addRangeTarget = (
+      id: string,
+      kind: RangeTargetNode['kind'],
+      x: number,
+      z: number,
+      distanceM: number,
+      opts?: { scale?: number; baseColor?: number; moveAmp?: number; moveSpeed?: number; movePhase?: number; yaw?: number; yBase?: number }
+    ) => {
+      const scale = opts?.scale ?? 1.0;
+      const baseColorHex = opts?.baseColor ?? (kind === 'gong' ? 0xf97316 : kind === 'duel_plate' ? 0xfbbf24 : kind === 'moving' ? 0x38bdf8 : kind === 'cqb' ? 0xf43f5e : 0xe2e8f0);
+      const yBase = opts?.yBase ?? 0;
+
+      const root = new THREE.Group();
+      root.position.set(x, yBase, z);
+      root.rotation.y = opts?.yaw ?? 0;
+      rootGroup.add(root);
+
+      // Weighted steel base frame flush on ground
+      const basePlate = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.95 * scale, 0.14, 0.65 * scale)), steelPostMat);
+      basePlate.position.y = 0.07;
+      basePlate.castShadow = true;
+      basePlate.receiveShadow = true;
+      root.add(basePlate);
+
+      // Hinged pivot at bottom-center so target smoothly flips backward when knocked down
+      const pivot = new THREE.Group();
+      pivot.position.set(0, 0.12, 0);
+      root.add(pivot);
+
+      const plateMat = trackMat(
+        new THREE.MeshStandardMaterial({
+          color: baseColorHex,
+          roughness: kind === 'gong' || kind === 'duel_plate' ? 0.34 : 0.62,
+          metalness: kind === 'gong' || kind === 'duel_plate' ? 0.72 : 0.35,
+          emissive: 0x000000,
+          emissiveIntensity: 0,
+        })
+      );
+
+      const hitMeshes: THREE.Object3D[] = [];
+      const registerHit = (mesh: THREE.Mesh, zone: 'head' | 'bullseye' | 'body') => {
+        mesh.userData.rangeTargetId = id;
+        mesh.userData.rangeZone = zone;
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        hitMeshes.push(mesh);
+      };
+
+      if (kind === 'gong' || kind === 'duel_plate') {
+        // Support mast + hanging circular steel gong plate + bullseye ring
+        const mast = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.14 * scale, 2.2 * scale, 0.14 * scale)), steelPostMat);
+        mast.position.y = 1.1 * scale;
+        root.add(mast);
+
+        const discGeo = trackGeo(new THREE.CylinderGeometry(0.56 * scale, 0.56 * scale, 0.12, 20));
+        const disc = new THREE.Mesh(discGeo, plateMat);
+        disc.rotation.x = Math.PI / 2;
+        disc.position.y = (kind === 'gong' ? 1.85 : 1.55) * scale;
+        pivot.add(disc);
+        registerHit(disc, 'body');
+
+        const bullGeo = trackGeo(new THREE.CylinderGeometry(0.18 * scale, 0.18 * scale, 0.14, 16));
+        const bull = new THREE.Mesh(bullGeo, bullseyeRedMat);
+        bull.rotation.x = Math.PI / 2;
+        bull.position.set(0, (kind === 'gong' ? 1.85 : 1.55) * scale, 0.015);
+        pivot.add(bull);
+        registerHit(bull, 'bullseye');
+      } else {
+        // Classic tactical silhouette target: legs/stem + torso plate + bullseye + head plate
+        const stem = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.12 * scale, 0.85 * scale, 0.12 * scale)), steelPostMat);
+        stem.position.y = 0.42 * scale;
+        pivot.add(stem);
+
+        const torso = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.68 * scale, 0.86 * scale, 0.11)), plateMat);
+        torso.position.y = 1.15 * scale;
+        pivot.add(torso);
+        registerHit(torso, 'body');
+
+        const bull = new THREE.Mesh(trackGeo(new THREE.CylinderGeometry(0.15 * scale, 0.15 * scale, 0.14, 16)), bullseyeRedMat);
+        bull.rotation.x = Math.PI / 2;
+        bull.position.set(0, 1.2 * scale, 0.012);
+        pivot.add(bull);
+        registerHit(bull, 'bullseye');
+
+        const head = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.32 * scale, 0.34 * scale, 0.12)), headOrangeMat);
+        head.position.y = 1.78 * scale;
+        pivot.add(head);
+        registerHit(head, 'head');
+      }
+
+      const maxHp = kind === 'gong' ? 120 : kind === 'moving' ? 85 : 70;
+      rangeTargets.push({
+        id,
+        kind,
+        distanceM,
+        basePos: new THREE.Vector3(x, yBase, z),
+        position: new THREE.Vector3(x, yBase, z),
+        hp: maxHp,
+        maxHp,
+        down: false,
+        resetTimer: 0,
+        hitFlashTimer: 0,
+        moveAxis: kind === 'moving' ? 'x' : undefined,
+        moveAmp: opts?.moveAmp,
+        moveSpeed: opts?.moveSpeed,
+        movePhase: opts?.movePhase,
+        root,
+        pivot,
+        hitMeshes,
+        plateMat,
+        baseColorHex,
+      });
+    };
+
+    // 25M Lane Silhouettes (5 targets)
+    [-16, -8, 0, 8, 16].forEach((tx, i) => addRangeTarget(`rt-25-${i}`, 'silhouette', tx, 12, 25));
+    // 50M Lane Silhouettes (5 targets)
+    [-16, -8, 0, 8, 16].forEach((tx, i) => addRangeTarget(`rt-50-${i}`, 'silhouette', tx, -12, 50));
+    // 75M Lane Silhouettes (4 targets)
+    [-12, -4, 4, 12].forEach((tx, i) => addRangeTarget(`rt-75-${i}`, 'silhouette', tx, -37, 75, { scale: 1.08 }));
+
+    // Moving Rail Track Targets (4 horizontal steel rails at 35m, 62m, 95m, 126m)
+    const movingRails: Array<{ z: number; dist: number; span: number; speed: number; phase: number }> = [
+      { z: 2, dist: 35, span: 18, speed: 1.15, phase: 0.2 },
+      { z: -25, dist: 62, span: 24, speed: 1.35, phase: 1.7 },
+      { z: -58, dist: 95, span: 30, speed: 1.05, phase: 3.1 },
+      { z: -88, dist: 126, span: 32, speed: 0.9, phase: 4.5 },
+    ];
+    movingRails.forEach((mr, i) => {
+      const rail = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(mr.span + 2.4, 0.16, 0.26)), railSteelMat);
+      rail.position.set(0, 0.08, mr.z);
+      rootGroup.add(rail);
+      for (const ex of [-mr.span / 2 - 1.1, mr.span / 2 + 1.1]) {
+        const stop = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(0.4, 0.55, 0.6)), rangeLineAmberMat);
+        stop.position.set(ex, 0.28, mr.z);
+        rootGroup.add(stop);
+      }
+      addRangeTarget(`rt-move-${i}`, 'moving', 0, mr.z, mr.dist, {
+        moveAmp: mr.span * 0.48,
+        moveSpeed: mr.speed,
+        movePhase: mr.phase,
+        scale: 1.05 + i * 0.05,
+      });
+    });
+
+    // Long-Range Sniper & DMR Steel Gongs (100m, 150m, 200m)
+    [-14, 0, 14].forEach((gx, i) => addRangeTarget(`rt-gong-100-${i}`, 'gong', gx, -62, 100, { scale: 1.25 }));
+    [-16, 0, 16].forEach((gx, i) => addRangeTarget(`rt-gong-150-${i}`, 'gong', gx, -112, 150, { scale: 1.55 }));
+    [-12, 0, 12].forEach((gx, i) => addRangeTarget(`rt-gong-200-${i}`, 'gong', gx, -162, 200, { scale: 1.9 }));
+
+    // =========================================================================
+    // WEST WING: CQB SHOOT-HOUSE (Walkable open-roof tactical clearing house)
+    // =========================================================================
+    addRangeSign(-54, 0, 22, 'CQB HOUSE', 'FLICK & ROOM CLEAR', 7.2, 2.0, '#22d3ee', 0);
+    const shPad = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(36, 0.12, 42)), concreteMat);
+    shPad.position.set(-54, 0.06, -6);
+    shPad.receiveShadow = true;
+    rootGroup.add(shPad);
+    staticRayMeshes.push(shPad);
+
+    // Outer & inner shoot-house timber walls (wide doorways for smooth movement)
+    addBox(-71.5, 1.85, -6, 0.8, 3.7, 40, plywoodMat);
+    addBox(-36.5, 1.85, -14, 0.8, 3.7, 24, plywoodMat);
+    addBox(-36.5, 1.85, 8, 0.8, 3.7, 12, plywoodMat);
+    addBox(-54, 1.85, -26, 35, 3.7, 0.8, plywoodMat);
+    // Front walls with wide center doorway
+    addBox(-64, 1.85, 14, 15, 3.7, 0.8, plywoodMat);
+    addBox(-44, 1.85, 14, 15, 3.7, 0.8, plywoodMat);
+    // Interior partition walls
+    addBox(-59, 1.65, 2, 12, 3.3, 0.7, plywoodMat);
+    addBox(-47, 1.65, -8, 12, 3.3, 0.7, plywoodMat);
+    addBox(-61, 1.65, -14, 0.7, 3.3, 12, plywoodMat);
+    // Low tactical cover blocks inside
+    addBox(-44, 0.65, 4, 2.4, 1.3, 1.1, concreteMat);
+    addBox(-54, 0.65, -18, 2.8, 1.3, 1.1, concreteMat);
+
+    // 6 CQB Pop-Up Room-Clearing Targets
+    const cqbPositions: Array<[number, number, number]> = [
+      [-64, 8, 0],
+      [-45, -1, 0],
+      [-65, -8, 0.3],
+      [-55, -14, 0],
+      [-42, -21, -0.3],
+      [-66, -21, 0.25],
+    ];
+    cqbPositions.forEach(([cx, cz, cyaw], i) => {
+      addRangeTarget(`rt-cqb-${i}`, 'cqb', cx, cz, Math.round(Math.hypot(cx, cz - 38)), { yaw: cyaw });
+    });
+
+    // =========================================================================
+    // EAST WING: DUEL TREE, DESTRUCTIBLE BREACH WALLS & ARMOR TEST BAY
+    // =========================================================================
+    addRangeSign(56, 0, 22, 'ARMOR BAY', 'RICOCHET & HEAVY TEST', 7.6, 2.0, '#34d399', 0);
+    const armorPad = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(42, 0.12, 52)), concreteMat);
+    armorPad.position.set(56, 0.06, -6);
+    armorPad.receiveShadow = true;
+    rootGroup.add(armorPad);
+    staticRayMeshes.push(armorPad);
+
+    // Elevated 6-plate Steel Duel Tree Rack facing south
+    const duelBeam = new THREE.Mesh(trackGeo(new THREE.BoxGeometry(11.5, 0.28, 0.45)), steelPostMat);
+    duelBeam.position.set(54, 0.14, -26);
+    rootGroup.add(duelBeam);
+    [-4.8, -2.9, -1.0, 1.0, 2.9, 4.8].forEach((dx, i) => {
+      addRangeTarget(`rt-duel-${i}`, 'duel_plate', 54 + dx, -26, Math.round(Math.hypot(54 + dx, -64)), {
+        scale: 0.85,
+        baseColor: i % 2 === 0 ? 0xfbbf24 : 0x38bdf8,
+      });
+    });
+
+    // Destructible concrete breach test walls behind the armor bay & west flank
+    addDestructibleWall('range-dw-1', -46, 0, -42, 8, 3.0, 1.0, 95, concreteMat, 'concrete');
+    addDestructibleWall('range-dw-2', -36, 0, -42, 8, 3.0, 1.0, 95, concreteMat, 'concrete');
+    addDestructibleWall('range-dw-3', 46, 0, -42, 8, 3.0, 1.0, 95, concreteMat, 'concrete');
+    addDestructibleWall('range-dw-4', 58, 0, -42, 8, 3.0, 1.0, 95, concreteMat, 'concrete');
+
+    // Respawning explosive fuel barrels for RPG/grenade practice
+    addExplosiveBarrel('range-barrel-1', -39, 0, -18);
+    addExplosiveBarrel('range-barrel-2', -64, 0, -28);
+    addExplosiveBarrel('range-barrel-3', 38, 0, -34);
+    addExplosiveBarrel('range-barrel-4', 66, 0, -34);
+    addExplosiveBarrel('range-barrel-5', -22, 0, -24);
+    addExplosiveBarrel('range-barrel-6', 22, 0, -24);
+
+    // Two Armory Stations right in the firing bay for walk-up weapon swaps
+    const arsenals: ArsenalNode[] = [
+      addArsenalStructure('range-arsenal-w', 'blue', -19, 0, 44, Math.PI),
+      addArsenalStructure('range-arsenal-e', 'blue', 19, 0, 44, Math.PI),
+    ];
+
+    // Mounted .50 cal HMG facing down the armor test lane
+    const mountedMgs: MountedMgNode[] = [
+      addMountedEmplacement('range-hmg-bay', 'hmg', 40, 0, 20, Math.PI, true),
+    ];
+
+    // Parked vehicles for testing bullet ricochets & heavy ordnance (Jeep, APC, M1A2 Tank)
+    const vehicles: VehicleNode[] = [
+      addTacticalVehicle('range-test-jeep', 'jeep', 42, 0, -8, Math.PI * 0.25, 'red'),
+      addTacticalVehicle('range-test-apc', 'apc', 56, 0, -10, 0, 'red'),
+      addTacticalVehicle('range-test-tank', 'heavy_tank', 70, 0, -12, -Math.PI * 0.2, 'red'),
+    ];
+
+    const pickups = spawnPickups([
+      { id: 'range-ammo-1', type: 'ammo', x: -8, y: 0.14, z: 37 },
+      { id: 'range-ammo-2', type: 'ammo', x: 8, y: 0.14, z: 37 },
+      { id: 'range-ammo-cqb', type: 'ammo', x: -54, y: 0.12, z: 12 },
+      { id: 'range-health-1', type: 'health', x: 0, y: 0.14, z: 42 },
+    ]);
+
+    return {
+      mapId,
+      rootGroup,
+      atmosphere,
+      colliders,
+      ramps,
+      staticRayMeshes,
+      destructibleWalls,
+      barrels,
+      zones,
+      arsenals,
+      hangars: [],
+      blueSpawns: [new THREE.Vector3(0, 0.14, 37.5)],
+      redSpawns: [new THREE.Vector3(0, 0.14, 37.5)],
+      waypoints: [
+        new THREE.Vector3(0, 0.14, 37.5),
+        new THREE.Vector3(-54, 0.12, 16),
+        new THREE.Vector3(56, 0.12, 16),
+        new THREE.Vector3(0, 0, -12),
+      ],
+      pickups,
+      beltPickups,
+      mountedMgs,
+      vehicles,
+      rangeTargets,
+      halfSize,
+      skyUniforms: skyUniformRef.current || undefined,
+      disposables: { geometries, materials, textures },
+    };
+  }
 
   // =========================================================================
   // MAP 1: INDUSTRIAL YARD (Expanded 720x720m · 4x Area · 3 Big Tactical Zones)

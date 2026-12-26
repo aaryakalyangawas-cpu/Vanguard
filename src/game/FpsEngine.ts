@@ -16,6 +16,7 @@ import {
   HangarNode,
   MAPS,
   MountedMgNode,
+  RangeTargetNode,
   resolveHorizontalCollision,
   VehicleNode,
 } from './arena';
@@ -60,6 +61,7 @@ import {
   MatchConfig,
   PokiRewardKind,
   RadarBlip,
+  RangeTargetHudState,
   ScoreboardEntry,
   TeamId,
   WeaponId,
@@ -181,6 +183,9 @@ interface BallisticBullet {
   mesh: THREE.Group;
   whizzed: boolean;
   splashRadius?: number;
+  lightPistolSmg?: boolean;
+  bounceOnVehicle?: boolean;
+  bouncesLeft?: number;
 }
 
 interface RocketProjectile {
@@ -364,7 +369,8 @@ export class FpsEngine {
   private weaponStates: Record<WeaponId, WeaponRuntimeState>;
 
   // Multiplayer Client
-  private mpClient = new MultiplayerClient();
+  private mpClient: MultiplayerClient;
+  private ownsMpClient = true;
   private mpConnected = false;
   private mpHumanCount = 1;
   private mpPingMs: number | null = null;
@@ -449,9 +455,35 @@ export class FpsEngine {
   private pumpAnimTimer = 0;
   private cameraShake = 0;
 
-  // Arsenal Armory State
+  // Arsenal Armory & Chat State
   private nearArsenalName: string | null = null;
   private arsenalOpen = false;
+  private chatOpen = false;
+
+  // Gun Range Practice State
+  private rangeHits = 0;
+  private rangeHeadshots = 0;
+  private rangeShotsFired = 0;
+  private rangeCombo = 0;
+  private rangeBestCombo = 0;
+  private rangeLastHitDistanceM: number | null = null;
+  private rangeLastHitZone: 'head' | 'bullseye' | 'body' | null = null;
+  private rangeLastHitDamage = 0;
+  private rangeLastHitTimeMs = 0;
+  private rangeDrillActive = false;
+  private rangeDrillTimeLeft = 0;
+  private rangeDrillScore = 0;
+  private rangeDrillBestScore = (() => {
+    try {
+      const saved = localStorage.getItem('vanguard_range_best_v1');
+      return saved ? Math.max(0, parseInt(saved, 10) || 0) : 0;
+    } catch {
+      return 0;
+    }
+  })();
+  private rangeMovingTargetsOn = true;
+  private rangeUnlimitedAmmo = true;
+  private rangeAnimClock = 0;
 
   // Kill Streaks & Air Strike
   private streakCurrent = 0;
@@ -628,11 +660,19 @@ export class FpsEngine {
   constructor(
     container: HTMLElement,
     initialConfig: MatchConfig,
-    onHudUpdate: (snapshot: HudSnapshot) => void
+    onHudUpdate: (snapshot: HudSnapshot) => void,
+    sharedMpClient?: MultiplayerClient
   ) {
     this.container = container;
     this.config = { ...initialConfig };
     this.onHudUpdate = onHudUpdate;
+    if (sharedMpClient) {
+      this.mpClient = sharedMpClient;
+      this.ownsMpClient = false;
+    } else {
+      this.mpClient = new MultiplayerClient();
+      this.ownsMpClient = true;
+    }
     soundEngine.setMuted(this.config.muted);
 
     this.loadout = [
@@ -847,6 +887,230 @@ export class FpsEngine {
     return this.config.matchMode === 'zombies';
   }
 
+  private isGunRangeMode(): boolean {
+    return this.config.matchMode === 'gun_range';
+  }
+
+  public openRangeArmory() {
+    if (!this.isGunRangeMode() || this.phase !== 'playing') return;
+    if (this.activeVehicle) this.exitVehicle(false);
+    if (this.activeMountedMg) {
+      this.activeMountedMg.muzzleFlash.visible = false;
+      this.activeMountedMg = null;
+      this.weaponPivot.visible = true;
+    }
+    this.arsenalOpen = true;
+    this.mouseDownLeft = false;
+    this.mouseDownRight = false;
+    this.isAds = false;
+    this.adsToggle = false;
+    this.keys = {};
+    if (document.pointerLockElement === this.renderer.domElement) {
+      document.exitPointerLock();
+    }
+    soundEngine.playMechanicalClick(640, 0.05);
+    this.emitHud();
+  }
+
+  public resetRangeTargets() {
+    if (!this.arena.rangeTargets) return;
+    for (const t of this.arena.rangeTargets) {
+      t.down = false;
+      t.hp = t.maxHp;
+      t.resetTimer = 0;
+      t.hitFlashTimer = 0;
+      t.pivot.rotation.x = 0;
+      t.plateMat.emissive.setHex(0x000000);
+      t.plateMat.emissiveIntensity = 0;
+    }
+    this.resetDestructibles();
+    for (const br of this.arena.barrels) {
+      br.destroyed = false;
+      br.burning = false;
+      br.hp = br.maxHp;
+      br.respawnTimer = 0;
+      br.meshGroup.visible = true;
+    }
+    soundEngine.playMechanicalClick(720, 0.045);
+    this.pickupNotice = 'All Range Targets, Walls & Barrels Reset';
+    this.pickupNoticeTimer = 2.2;
+    this.emitHud();
+  }
+
+  public toggleRangeMovingTargets() {
+    this.rangeMovingTargetsOn = !this.rangeMovingTargetsOn;
+    soundEngine.playMechanicalClick(this.rangeMovingTargetsOn ? 680 : 420, 0.04);
+    this.pickupNotice = this.rangeMovingTargetsOn ? 'Moving Rail Targets: ON' : 'Moving Rail Targets: OFF';
+    this.pickupNoticeTimer = 2.0;
+    this.emitHud();
+  }
+
+  public toggleRangeUnlimitedAmmo() {
+    this.rangeUnlimitedAmmo = !this.rangeUnlimitedAmmo;
+    soundEngine.playMechanicalClick(this.rangeUnlimitedAmmo ? 740 : 400, 0.04);
+    this.pickupNotice = this.rangeUnlimitedAmmo ? 'Unlimited Reserve Ammo: ON' : 'Unlimited Reserve Ammo: OFF';
+    this.pickupNoticeTimer = 2.0;
+    this.emitHud();
+  }
+
+  public toggleRangeDrill() {
+    if (!this.isGunRangeMode()) return;
+    if (this.rangeDrillActive) {
+      this.rangeDrillActive = false;
+      this.rangeDrillTimeLeft = 0;
+      this.pickupNotice = `Aim Drill Stopped · Score ${this.rangeDrillScore}`;
+      this.pickupNoticeTimer = 2.4;
+    } else {
+      this.rangeDrillActive = true;
+      this.rangeDrillTimeLeft = 60;
+      this.rangeDrillScore = 0;
+      this.rangeCombo = 0;
+      this.resetRangeTargets();
+      soundEngine.playStreakCue(2);
+      this.pickupNotice = '60s AIM DRILL STARTED — Hit Heads (+25) & Bullseyes (+18)!';
+      this.pickupNoticeTimer = 3.2;
+    }
+    this.emitHud();
+  }
+
+  public teleportToRangeZone(zone: 'bay' | 'killhouse' | 'armor' | 'sniper') {
+    if (!this.isGunRangeMode() || !this.player) return;
+    if (this.activeVehicle) this.exitVehicle(false);
+    if (this.activeMountedMg) {
+      this.activeMountedMg.muzzleFlash.visible = false;
+      this.activeMountedMg = null;
+      this.weaponPivot.visible = true;
+    }
+    if (zone === 'bay') {
+      this.player.position.set(0, 0.14, 37.5);
+      this.player.yaw = 0;
+    } else if (zone === 'killhouse') {
+      this.player.position.set(-54, 0.12, 18.5);
+      this.player.yaw = 0;
+    } else if (zone === 'armor') {
+      this.player.position.set(48, 0.12, 19);
+      this.player.yaw = -0.22;
+    } else {
+      this.player.position.set(0, 0.14, -40);
+      this.player.yaw = 0;
+    }
+    this.player.pitch = 0;
+    this.player.velocity.set(0, 0, 0);
+    soundEngine.playPickup();
+    this.pickupNotice =
+      zone === 'bay'
+        ? 'Moved to Firing Line (25–200m)'
+        : zone === 'killhouse'
+        ? 'Moved to CQB Shoot-House'
+        : zone === 'armor'
+        ? 'Moved to Armor & Ricochet Test Bay'
+        : 'Moved to Long-Range Sniper Lane';
+    this.pickupNoticeTimer = 2.2;
+    this.emitHud();
+  }
+
+  private hitRangeTarget(
+    target: RangeTargetNode,
+    zone: 'head' | 'bullseye' | 'body',
+    rawDamage: number,
+    hitPt: THREE.Vector3,
+    attacker?: CombatantActor
+  ) {
+    if (target.down) return;
+    const mult = zone === 'head' ? 2.0 : zone === 'bullseye' ? 1.5 : 1.0;
+    const dmg = Math.max(5, Math.round(rawDamage * mult));
+    target.hp = Math.max(0, target.hp - dmg);
+    target.hitFlashTimer = 0.14;
+    target.plateMat.emissive.setHex(zone === 'head' ? 0xfbbf24 : zone === 'bullseye' ? 0xf87171 : 0x38bdf8);
+    target.plateMat.emissiveIntensity = 1.65;
+
+    const knockedDown = target.hp <= 0;
+    if (knockedDown) {
+      target.down = true;
+      target.resetTimer = this.rangeDrillActive ? 1.85 : 2.6;
+    }
+
+    const distM = this.player ? Math.round(this.player.position.distanceTo(target.position)) : target.distanceM;
+    this.rangeHits += 1;
+    if (zone === 'head' || zone === 'bullseye') {
+      this.rangeHeadshots += 1;
+    }
+    this.rangeCombo += 1;
+    if (this.rangeCombo > this.rangeBestCombo) this.rangeBestCombo = this.rangeCombo;
+    this.rangeLastHitDistanceM = distM;
+    this.rangeLastHitZone = zone;
+    this.rangeLastHitDamage = dmg;
+    this.rangeLastHitTimeMs = performance.now();
+
+    if (this.rangeDrillActive) {
+      const basePts = zone === 'head' ? 25 : zone === 'bullseye' ? 18 : 10;
+      const bonus = knockedDown ? 5 : 0;
+      this.rangeDrillScore += basePts + bonus;
+      if (this.rangeDrillScore > this.rangeDrillBestScore) {
+        this.rangeDrillBestScore = this.rangeDrillScore;
+        try {
+          localStorage.setItem('vanguard_range_best_v1', String(this.rangeDrillBestScore));
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    this.spawnSparks(hitPt, zone === 'head' ? 0xfde047 : zone === 'bullseye' ? 0xf87171 : 0xfff1b8, knockedDown ? 10 : 6);
+    if (!attacker || attacker.isPlayer) {
+      this.hitmarkerType = knockedDown ? 'kill' : zone === 'head' || zone === 'bullseye' ? 'head' : 'body';
+      this.hitmarkerTime = performance.now();
+      const vol = THREE.MathUtils.clamp(1.0 - distM / 280, 0.3, 0.95);
+      soundEngine.playSteelTargetHit(zone, vol);
+      soundEngine.playHitmarker(zone === 'head' || zone === 'bullseye', knockedDown);
+    }
+  }
+
+  private updateRangeTargets(dt: number) {
+    const targets = this.arena.rangeTargets;
+    if (!targets || targets.length === 0) return;
+
+    this.rangeAnimClock += dt;
+
+    if (this.rangeDrillActive) {
+      this.rangeDrillTimeLeft = Math.max(0, this.rangeDrillTimeLeft - dt);
+      if (this.rangeDrillTimeLeft <= 0) {
+        this.rangeDrillActive = false;
+        soundEngine.playStreakCue(3);
+        this.pickupNotice = `Drill Complete! Score ${this.rangeDrillScore} · Best ${this.rangeDrillBestScore}`;
+        this.pickupNoticeTimer = 4.5;
+        this.emitHud();
+      }
+    }
+
+    for (const t of targets) {
+      if (t.kind === 'moving' && this.rangeMovingTargetsOn && t.moveAmp && t.moveSpeed) {
+        const offsetX = Math.sin(this.rangeAnimClock * t.moveSpeed + (t.movePhase ?? 0)) * t.moveAmp;
+        t.root.position.x = t.basePos.x + offsetX;
+        t.position.x = t.root.position.x;
+      }
+
+      if (t.down) {
+        t.resetTimer -= dt;
+        if (t.resetTimer <= 0) {
+          t.down = false;
+          t.hp = t.maxHp;
+        }
+      }
+
+      const desiredRotX = t.down ? -Math.PI * 0.48 : 0;
+      t.pivot.rotation.x = THREE.MathUtils.damp(t.pivot.rotation.x, desiredRotX, t.down ? 16 : 9, dt);
+
+      if (t.hitFlashTimer > 0) {
+        t.hitFlashTimer = Math.max(0, t.hitFlashTimer - dt);
+        if (t.hitFlashTimer <= 0) {
+          t.plateMat.emissive.setHex(0x000000);
+          t.plateMat.emissiveIntensity = 0;
+        }
+      }
+    }
+  }
+
   private promoteGunGameActor(actor: CombatantActor): boolean {
     if (this.config.matchMode !== 'gun_game') return false;
     actor.gunGameTier += 1;
@@ -887,6 +1151,10 @@ export class FpsEngine {
         this.mpConnected = true;
         this.mpStatus = 'connected';
         this.mpBackendMode = this.mpClient.backendMode;
+        if (this.phase !== 'playing' || this.config.mode !== 'multiplayer') {
+          this.emitHud();
+          return;
+        }
         const mapChanged = this.arena.mapId !== info.mapId;
         const rulesChanged =
           this.config.matchMode !== info.matchMode ||
@@ -1168,6 +1436,14 @@ export class FpsEngine {
         false
       );
     } else {
+      const isLightPistolSmg =
+        spec.category === 'smg' || (spec.category === 'pistol' && spec.id !== 'deagle50');
+      const bounceOnVehicle =
+        spec.category === 'smg' ||
+        spec.category === 'assault' ||
+        spec.category === 'dmr' ||
+        spec.category === 'sniper' ||
+        spec.category === 'pistol';
       this.spawnBallisticBullet(
         origin,
         origin,
@@ -1180,7 +1456,10 @@ export class FpsEngine {
         sender.id,
         sender.team,
         spec.shortName,
-        spec.tracerColor
+        spec.tracerColor,
+        undefined,
+        isLightPistolSmg,
+        bounceOnVehicle
       );
     }
   }
@@ -1482,6 +1761,14 @@ export class FpsEngine {
       return;
     }
 
+    if (this.isGunRangeMode()) {
+      this.player.position.set(0, 0.14, 37.5);
+      this.player.yaw = 0;
+      this.player.pitch = 0;
+      this.selectSlot(0, true);
+      return;
+    }
+
     const shouldSpawnBots = this.config.mode === 'solo' || this.config.botFill;
     const teamSize = shouldSpawnBots
       ? this.config.mode === 'multiplayer'
@@ -1632,6 +1919,7 @@ export class FpsEngine {
 
   public updateConfig(next: Partial<MatchConfig>) {
     const prevMap = this.config.mapId;
+    const prevMode = this.config.matchMode;
     this.config = { ...this.config, ...next };
     soundEngine.setMuted(this.config.muted || this.adMuted);
 
@@ -1643,9 +1931,37 @@ export class FpsEngine {
       this.player.name = next.username.trim().slice(0, 18) || 'Vanguard-1';
     }
 
-    if (next.mapId && next.mapId !== prevMap && this.phase === 'lobby') {
-      this.loadArena(next.mapId);
-      this.setupMatchActors();
+    if (this.phase === 'lobby') {
+      const effectiveMap = this.isGunRangeMode() ? 'range' : this.config.mapId;
+      if (effectiveMap !== this.arena.mapId || (next.mapId && next.mapId !== prevMap)) {
+        this.loadArena(effectiveMap);
+        this.setupMatchActors();
+      }
+      if (next.matchMode && next.matchMode !== prevMode) {
+        this.applySceneAtmosphere(this.isZombieMode());
+      }
+    }
+    this.emitHud();
+  }
+
+  public setChatOpen(open: boolean) {
+    if (this.phase !== 'playing') {
+      this.chatOpen = false;
+      return;
+    }
+    this.chatOpen = open;
+    if (open) {
+      this.keys = {};
+      this.mouseDownLeft = false;
+      this.mouseDownRight = false;
+      this.isAds = false;
+      this.isSteadyAim = false;
+      this.adsToggle = false;
+      if (document.pointerLockElement === this.renderer.domElement) {
+        document.exitPointerLock();
+      }
+    } else if (!this.arsenalOpen) {
+      this.requestPointerLock();
     }
     this.emitHud();
   }
@@ -1817,6 +2133,7 @@ export class FpsEngine {
 
     this.lobbyInspecting = false;
     this.adPaused = false;
+    this.chatOpen = false;
     this.inMatchDropsUsed = 0;
     this.revivesUsed = 0;
     this.zombieLastStandTimer = 0;
@@ -1825,6 +2142,12 @@ export class FpsEngine {
     const hasJuggernautPerk = Boolean(lobbyPerks?.juggernaut);
     const hasOrdnancePerk = Boolean(lobbyPerks?.heavyOrdnance);
     this.juggernautActive = hasJuggernautPerk;
+
+    const isGunRange = this.isGunRangeMode();
+    if (isGunRange) {
+      this.config.mapId = 'range';
+      this.config.mode = 'solo';
+    }
 
     const isGunGame = this.config.matchMode === 'gun_game';
     this.loadout = isGunGame
@@ -1904,14 +2227,32 @@ export class FpsEngine {
     if (hasJuggernautPerk) activePerkLabels.push(this.isZombieMode() ? '150 HP + 5 LIVES' : '150 HP OVER-ARMOR');
     if (hasOrdnancePerk) activePerkLabels.push('+50% AMMO + 3 BELTS');
 
+    this.rangeHits = 0;
+    this.rangeHeadshots = 0;
+    this.rangeShotsFired = 0;
+    this.rangeCombo = 0;
+    this.rangeBestCombo = 0;
+    this.rangeLastHitDistanceM = null;
+    this.rangeLastHitZone = null;
+    this.rangeLastHitDamage = 0;
+    this.rangeLastHitTimeMs = 0;
+    this.rangeDrillActive = false;
+    this.rangeDrillTimeLeft = 0;
+    this.rangeDrillScore = 0;
+    this.rangeMovingTargetsOn = true;
+    this.rangeUnlimitedAmmo = true;
+    this.rangeAnimClock = 0;
+
     this.streakBanner = isGunGame
       ? `GUN GAME · TIER 1/${GUN_GAME_LADDER.length} (${WEAPONS[GUN_GAME_LADDER[0]].shortName})`
+      : isGunRange
+      ? 'TACTICAL GUN RANGE · [I] SWITCH WEAPON · [J] AIM DRILL · [N] RESET'
       : activePerkLabels.length > 0
       ? `PERKS ARMED · ${activePerkLabels.join(' · ')}`
       : this.isZombieMode()
       ? 'OUTBREAK · WAVE 1 INCOMING — SURVIVE THE HORDE'
       : null;
-    this.streakBannerTimer = isGunGame || this.isZombieMode() || activePerkLabels.length > 0 ? 4.0 : 0;
+    this.streakBannerTimer = isGunGame || isGunRange || this.isZombieMode() || activePerkLabels.length > 0 ? 4.0 : 0;
     this.lockCandidateId = null;
     this.lockCandidateName = null;
     this.lockProgress = 0;
@@ -1971,6 +2312,7 @@ export class FpsEngine {
         botFill: this.config.botFill,
         weaponId: this.activeWeapon,
         resetIfEnded: true,
+        inMatch: true,
       });
     } else {
       this.mpClient.disconnect();
@@ -2113,6 +2455,7 @@ export class FpsEngine {
   public returnToLobby() {
     this.phase = 'lobby';
     this.arsenalOpen = false;
+    this.chatOpen = false;
     this.weaponPivot.visible = false;
     this.mouseDownLeft = false;
     this.mouseDownRight = false;
@@ -2139,7 +2482,11 @@ export class FpsEngine {
     this.nearHangar = null;
     soundEngine.updateVehicleEngine(false, 0, false);
     soundEngine.updateHelicopterAudio(false, 0, false);
-    this.mpClient.disconnect();
+    if (this.config.mode === 'multiplayer' && this.mpClient.connected) {
+      this.mpClient.sendCommsMeta({ inMatch: false });
+    } else {
+      this.mpClient.disconnect();
+    }
     this.applySceneAtmosphere(false);
     this.clearDynamicEffects();
     this.resetMountedMgs();
@@ -2510,6 +2857,7 @@ export class FpsEngine {
       !this.pointerLocked &&
       this.phase === 'playing' &&
       !this.arsenalOpen &&
+      !this.chatOpen &&
       !this.isTouchControlsActive() &&
       !this.adPaused &&
       !isZombieLastStand
@@ -2558,7 +2906,19 @@ export class FpsEngine {
       return;
     }
 
-    if (this.arsenalOpen) return;
+    if (e.code === 'Escape' && this.chatOpen) {
+      e.preventDefault();
+      this.setChatOpen(false);
+      return;
+    }
+
+    if (this.arsenalOpen || this.chatOpen) return;
+
+    if (e.code === 'Enter' && this.phase === 'playing' && !e.repeat) {
+      e.preventDefault();
+      this.setChatOpen(true);
+      return;
+    }
 
     if (
       this.phase === 'playing' &&
@@ -2623,6 +2983,11 @@ export class FpsEngine {
     } else if (e.code === 'KeyT' && !e.repeat && !lockedOut) this.startDigTrench();
     else if (e.code === 'KeyF') this.adsToggle = !this.adsToggle;
     else if (e.code === 'KeyE' && !e.repeat) this.toggleMountOrArsenal();
+    else if (e.code === 'KeyI' && !e.repeat && this.isGunRangeMode()) this.openRangeArmory();
+    else if (e.code === 'KeyJ' && !e.repeat && this.isGunRangeMode()) this.toggleRangeDrill();
+    else if (e.code === 'KeyN' && !e.repeat && this.isGunRangeMode()) this.resetRangeTargets();
+    else if (e.code === 'KeyU' && !e.repeat && this.isGunRangeMode()) this.toggleRangeMovingTargets();
+    else if (e.code === 'KeyO' && !e.repeat && this.isGunRangeMode()) this.toggleRangeUnlimitedAmmo();
     else if (e.code === 'KeyH' && !e.repeat && this.nearDestroyedMg && !this.repairingMg) {
       this.startRepairDestroyedMg(this.nearDestroyedMg);
     } else if (e.code === 'KeyX' && !e.repeat) this.tryCallAirstrike();
@@ -4202,6 +4567,13 @@ export class FpsEngine {
     }
 
     state.mag -= 1;
+    if (this.isGunRangeMode()) {
+      this.rangeShotsFired += 1;
+      if (this.rangeUnlimitedAmmo) {
+        state.reserve = spec.reserveMax;
+        this.grenades = this.maxGrenades;
+      }
+    }
     this.fireCooldown = 60 / spec.rpm;
     if (spec.fireMode !== 'AUTO') {
       this.semiTriggerReleased = false;
@@ -4316,6 +4688,14 @@ export class FpsEngine {
           'YXZ'
         );
         const bulletDir = new THREE.Vector3(0, 0, -1).applyEuler(_euler).normalize();
+        const isLightPistolSmg =
+          spec.category === 'smg' || (spec.category === 'pistol' && spec.id !== 'deagle50');
+        const bounceOnVehicle =
+          spec.category === 'smg' ||
+          spec.category === 'assault' ||
+          spec.category === 'dmr' ||
+          spec.category === 'sniper' ||
+          spec.category === 'pistol';
         this.spawnBallisticBullet(
           this.camera.position.clone(),
           muzzleWorld.clone(),
@@ -4328,7 +4708,10 @@ export class FpsEngine {
           this.player.id,
           this.player.team,
           spec.shortName,
-          spec.tracerColor
+          spec.tracerColor,
+          undefined,
+          isLightPistolSmg,
+          bounceOnVehicle
         );
 
         if (p === 0 && this.config.mode === 'multiplayer') {
@@ -4399,7 +4782,9 @@ export class FpsEngine {
     team: TeamId,
     weaponShort: string,
     tracerColor: number,
-    splashRadius?: number
+    splashRadius?: number,
+    lightPistolSmg = false,
+    bounceOnVehicle = false
   ) {
     if (this.bullets.length > 96) {
       const oldest = this.bullets.shift();
@@ -4446,6 +4831,9 @@ export class FpsEngine {
       mesh: group,
       whizzed: false,
       splashRadius,
+      lightPistolSmg,
+      bounceOnVehicle,
+      bouncesLeft: bounceOnVehicle ? 2 : 0,
     });
   }
 
@@ -4739,6 +5127,17 @@ export class FpsEngine {
       }
     }
 
+    if (this.arena.rangeTargets) {
+      for (const rt of this.arena.rangeTargets) {
+        if (rt.down) continue;
+        const tCenter = new THREE.Vector3(rt.position.x, rt.position.y + 1.15, rt.position.z);
+        const tDist = blastEye.distanceTo(tCenter);
+        if (tDist <= radius + 1.2) {
+          this.hitRangeTarget(rt, 'body', maxDamage, tCenter, attacker);
+        }
+      }
+    }
+
     if (!attacker) return;
 
     for (const victim of this.actors) {
@@ -5017,6 +5416,7 @@ export class FpsEngine {
     weaponShort: string
   ): boolean {
     if (!victim.alive || victim.spawnShieldTimer > 0) return false;
+    if (this.isGunRangeMode() && victim.isPlayer) return false;
     if (victim.isZombie && attacker.isZombie) return false;
     if (this.isZombieMode() && victim.isHuman && attacker.isHuman && victim.id !== attacker.id) {
       return false;
@@ -7577,6 +7977,14 @@ export class FpsEngine {
         )
         .normalize();
 
+      const isLightPistolSmg =
+        spec.category === 'smg' || (spec.category === 'pistol' && spec.id !== 'deagle50');
+      const bounceOnVehicle =
+        spec.category === 'smg' ||
+        spec.category === 'assault' ||
+        spec.category === 'dmr' ||
+        spec.category === 'sniper' ||
+        spec.category === 'pistol';
       this.spawnBallisticBullet(
         muzzlePos.clone(),
         muzzlePos.clone(),
@@ -7589,7 +7997,10 @@ export class FpsEngine {
         bot.id,
         bot.team,
         spec.shortName,
-        spec.tracerColor
+        spec.tracerColor,
+        undefined,
+        isLightPistolSmg,
+        bounceOnVehicle
       );
     }
   }
@@ -7976,6 +8387,7 @@ export class FpsEngine {
 
       let hitActor: CombatantActor | null = null;
       let hitVehicle: VehicleNode | null = null;
+      const hitVehicleNormal = new THREE.Vector3(0, 1, 0);
       let hitJet: { jet: AirstrikeJet; strike: ActiveAirstrike } | null = null;
       let hitPoint = new THREE.Vector3();
       let hitHead = false;
@@ -8024,6 +8436,18 @@ export class FpsEngine {
             hitVehicle = vFound;
             hitJet = null;
             hitPoint.copy(vh.point);
+            if (vh.face) {
+              hitVehicleNormal.copy(vh.face.normal).transformDirection(vh.object.matrixWorld).normalize();
+              if (hitVehicleNormal.dot(segDir) > 0) {
+                hitVehicleNormal.negate();
+              }
+            } else {
+              hitVehicleNormal
+                .copy(vh.point)
+                .sub(vFound.position)
+                .setY(Math.max(0.25, vh.point.y - vFound.position.y))
+                .normalize();
+            }
           }
         }
       }
@@ -8031,9 +8455,19 @@ export class FpsEngine {
       const enemyMeshes: THREE.Object3D[] = [];
       for (const actor of this.actors) {
         if (!actor.alive || actor.id === b.attackerId || (!this.isFfaLike() && actor.team === b.team)) continue;
-        if (actor.isPlayer && this.activeVehicle && this.activeVehicleSeat < 2) continue;
+        if (actor.isPlayer && this.activeVehicle) {
+          const vType = this.activeVehicle.type;
+          const enclosedSeat =
+            vType === 'apc' || vType === 'attack_heli'
+              ? this.activeVehicleSeat < 2
+              : vType === 'tank' || vType === 'heavy_tank'
+              ? this.activeVehicleSeat < 1
+              : false;
+          if (enclosedSeat) continue;
+        }
         if (actor.isPlayer) {
-          const pCenter = _vecC.set(actor.position.x, actor.position.y + 1.12, actor.position.z);
+          const pCenterY = this.activeVehicle ? actor.position.y + 0.35 : actor.position.y + 1.12;
+          const pCenter = _vecC.set(actor.position.x, pCenterY, actor.position.z);
           lineSeg.set(b.pos, nextPos);
           lineSeg.closestPointToPoint(pCenter, true, closestPt);
           const dSq = closestPt.distanceToSquared(pCenter);
@@ -8045,7 +8479,7 @@ export class FpsEngine {
               hitVehicle = null;
               hitJet = null;
               hitPoint.copy(closestPt);
-              hitHead = closestPt.y > actor.position.y + 1.48;
+              hitHead = closestPt.y > (this.activeVehicle ? actor.position.y + 0.55 : actor.position.y + 1.48);
             }
           } else if (!b.whizzed && dSq < 5.8) {
             b.whizzed = true;
@@ -8075,6 +8509,28 @@ export class FpsEngine {
         }
       }
 
+      if (this.arena.rangeTargets && this.arena.rangeTargets.length > 0) {
+        const targetMeshes: THREE.Object3D[] = [];
+        for (const rt of this.arena.rangeTargets) {
+          if (!rt.down) targetMeshes.push(...rt.hitMeshes);
+        }
+        if (targetMeshes.length > 0) {
+          const rtHits = this.raycaster.intersectObjects(targetMeshes, false);
+          if (rtHits.length > 0 && rtHits[0].distance < hitDist) {
+            const rh = rtHits[0];
+            const rtId = rh.object.userData.rangeTargetId as string;
+            const rtZone = (rh.object.userData.rangeZone as 'head' | 'bullseye' | 'body') || 'body';
+            const rtFound = this.arena.rangeTargets.find((t) => t.id === rtId);
+            if (rtFound && !rtFound.down) {
+              const attacker = this.actors.find((a) => a.id === b.attackerId);
+              this.hitRangeTarget(rtFound, rtZone, b.damage, rh.point, attacker);
+              this.removeBulletAt(i);
+              continue;
+            }
+          }
+        }
+      }
+
       if (hitJet) {
         const attacker = this.actors.find((a) => a.id === b.attackerId);
         if (b.damage > 0) {
@@ -8098,12 +8554,44 @@ export class FpsEngine {
 
       if (hitVehicle) {
         const attacker = this.actors.find((a) => a.id === b.attackerId);
+        if (b.bounceOnVehicle) {
+          this.spawnSparks(hitPoint, 0xfff1b8, 7);
+          const distToP = hitPoint.distanceTo(this.player.position);
+          if (distToP < 55) {
+            soundEngine.playRicochet(THREE.MathUtils.clamp((1 - distToP / 55) * 1.15, 0.14, 0.72));
+          }
+          if ((b.bouncesLeft ?? 0) > 0) {
+            b.bouncesLeft = (b.bouncesLeft ?? 1) - 1;
+            b.vel.reflect(hitVehicleNormal).multiplyScalar(0.68);
+            b.vel.x += (Math.random() - 0.5) * 14;
+            b.vel.y += Math.random() * 8;
+            b.vel.z += (Math.random() - 0.5) * 14;
+            b.traveled += hitDist;
+            b.pos.copy(hitPoint).addScaledVector(hitVehicleNormal, 0.14);
+            b.visualPos.copy(b.pos);
+            b.mesh.position.copy(b.visualPos);
+            _bulletLookTmp.copy(b.visualPos).add(b.vel);
+            b.mesh.lookAt(_bulletLookTmp);
+            continue;
+          }
+          this.removeBulletAt(i);
+          continue;
+        }
         if (b.damage > 0) {
-          const destroyed = this.damageVehicle(hitVehicle, Math.round(b.damage * 0.6), attacker);
-          if (attacker?.isPlayer) {
-            this.hitmarkerType = destroyed ? 'kill' : 'body';
-            this.hitmarkerTime = performance.now();
-            soundEngine.playHitmarker(destroyed, destroyed);
+          const isHeavyArmor =
+            hitVehicle.type === 'tank' ||
+            hitVehicle.type === 'heavy_tank' ||
+            hitVehicle.type === 'apc' ||
+            hitVehicle.type === 'attack_heli';
+          const armorMult = b.lightPistolSmg ? (isHeavyArmor ? 0 : 0.25) : 0.6;
+          const vDmg = Math.round(b.damage * armorMult);
+          if (vDmg > 0) {
+            const destroyed = this.damageVehicle(hitVehicle, vDmg, attacker);
+            if (attacker?.isPlayer) {
+              this.hitmarkerType = destroyed ? 'kill' : 'body';
+              this.hitmarkerTime = performance.now();
+              soundEngine.playHitmarker(destroyed, destroyed);
+            }
           }
         }
         this.spawnSparks(hitPoint, 0xfbbf24, 6);
@@ -8119,13 +8607,19 @@ export class FpsEngine {
         if (b.damage > 0) {
           let dmg = b.damage;
           if (hitHead) dmg = Math.round(dmg * b.headshotMult);
-          if (b.traveled > b.maxRange * 0.55) {
+          const falloffStart = b.lightPistolSmg ? 0.36 : 0.55;
+          const falloffLoss = b.lightPistolSmg ? 0.52 : 0.35;
+          const minDmg = b.lightPistolSmg ? 4 : 6;
+          if (b.traveled > b.maxRange * falloffStart) {
             const t = THREE.MathUtils.clamp(
-              (b.traveled - b.maxRange * 0.55) / (b.maxRange * 0.45),
+              (b.traveled - b.maxRange * falloffStart) / (b.maxRange * (1 - falloffStart)),
               0,
               1
             );
-            dmg = Math.max(6, Math.round(dmg * (1 - 0.35 * t)));
+            dmg = Math.max(minDmg, Math.round(dmg * (1 - falloffLoss * t)));
+          }
+          if (b.lightPistolSmg && !hitHead && !hitActor.isZombie) {
+            dmg = Math.max(4, Math.round(dmg * 0.85));
           }
           if (hitActor.isPlayer && !hitHead) {
             dmg = Math.round(dmg * 0.85);
@@ -8665,6 +9159,11 @@ export class FpsEngine {
       this.sunLight.target.position.set(0, 0, 0);
       this.sunLight.position.copy(this.sunBaseOffset);
       this.sunLight.target.updateMatrixWorld();
+      if (this.arena.oceanTextures) {
+        this.arena.oceanTextures.map.offset.x = (this.arena.oceanTextures.map.offset.x + dt * 0.012) % 1;
+        this.arena.oceanTextures.map.offset.y = (this.arena.oceanTextures.map.offset.y + dt * 0.006) % 1;
+        this.arena.oceanTextures.bumpMap.offset.copy(this.arena.oceanTextures.map.offset);
+      }
       this.updatePickups(dt);
       this.updateEffects(dt);
     } else if (this.phase === 'playing') {
@@ -8673,7 +9172,7 @@ export class FpsEngine {
         if (this.damageFlash > 0) {
           this.damageFlash = Math.max(0, this.damageFlash - dt * 3.2);
         }
-        if (this.config.mode === 'solo' && !this.isZombieMode()) {
+        if (this.config.mode === 'solo' && !this.isZombieMode() && !this.isGunRangeMode()) {
           this.timeRemaining = Math.max(0, this.timeRemaining - dt);
           if (this.timeRemaining <= 0) {
             this.endMatch();
@@ -8685,6 +9184,9 @@ export class FpsEngine {
           this.updateRemoteHumansAndBots(dt);
           this.updatePickups(dt);
           this.updateEffects(dt);
+          if (this.isGunRangeMode()) {
+            this.updateRangeTargets(dt);
+          }
         }
       }
 
@@ -9054,8 +9556,37 @@ export class FpsEngine {
         }
       : null;
 
+    const rangeHud: RangeTargetHudState | null = this.isGunRangeMode()
+      ? {
+          hits: this.rangeHits,
+          headshots: this.rangeHeadshots,
+          shotsFired: this.rangeShotsFired,
+          accuracyPct:
+            this.rangeShotsFired > 0
+              ? Math.min(100, Math.round((this.rangeHits / this.rangeShotsFired) * 100))
+              : 0,
+          targetsDown: this.arena.rangeTargets
+            ? this.arena.rangeTargets.filter((t) => t.down).length
+            : 0,
+          totalTargets: this.arena.rangeTargets ? this.arena.rangeTargets.length : 0,
+          combo: this.rangeCombo,
+          bestCombo: this.rangeBestCombo,
+          lastHitDistanceM: this.rangeLastHitDistanceM,
+          lastHitZone: this.rangeLastHitZone,
+          lastHitDamage: this.rangeLastHitDamage,
+          lastHitTimeMs: this.rangeLastHitTimeMs,
+          drillActive: this.rangeDrillActive,
+          drillTimeLeft: this.rangeDrillTimeLeft,
+          drillScore: this.rangeDrillScore,
+          drillBestScore: this.rangeDrillBestScore,
+          movingTargetsOn: this.rangeMovingTargetsOn,
+          unlimitedAmmo: this.rangeUnlimitedAmmo,
+        }
+      : null;
+
     this.onHudUpdate({
       phase: this.phase,
+      chatOpen: this.chatOpen,
       playerUsername: this.player?.name || this.config.username || 'Vanguard-1',
       playerTeam: this.player?.team || this.config.playerTeam || 'blue',
       mode: this.config.mode,
@@ -9073,6 +9604,7 @@ export class FpsEngine {
       timeRemaining: this.timeRemaining,
       gunGame: gunGameHud,
       zombies: zombieHud,
+      rangeHud,
       adPerks: {
         inMatchDropsUsed: this.inMatchDropsUsed,
         inMatchDropsMax: this.inMatchDropsMax,
@@ -9240,7 +9772,9 @@ export class FpsEngine {
     clearTimeout(this.frameId);
     soundEngine.updateVehicleEngine(false, 0, false);
     soundEngine.updateHelicopterAudio(false, 0, false);
-    this.mpClient.disconnect();
+    if (this.ownsMpClient) {
+      this.mpClient.disconnect();
+    }
 
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('orientationchange', this.handleOrientationResize);

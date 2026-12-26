@@ -9,17 +9,23 @@ import {
   Pause,
   Plane,
   Radio,
+  RotateCcw,
+  Target,
   Users,
   Volume2,
   VolumeX,
+  Wrench,
 } from 'lucide-react';
-import { HudSnapshot } from '../game/types';
+import { ChatChannel, HudSnapshot } from '../game/types';
 import { WEAPONS } from '../game/weapons';
+import { CommsSnapshot } from '../services/commsService';
+import { MatchCommsOverlay } from './MatchCommsOverlay';
 import { ScoreboardModal } from './ScoreboardModal';
 import { TacticalRadar } from './TacticalRadar';
 
 interface TacticalHudProps {
   hud: HudSnapshot;
+  comms: CommsSnapshot;
   showScoreboard: boolean;
   muted: boolean;
   isFullscreen?: boolean;
@@ -33,6 +39,18 @@ interface TacticalHudProps {
   onSelectSlot: (slotIndex: 0 | 1 | 2) => void;
   onReviveZombie: () => void;
   onGiveUpLastStand: () => void;
+  onSetChatOpen: (open: boolean) => void;
+  onSendChat: (text: string, channel?: ChatChannel) => void;
+  onToggleMic: () => void;
+  onSetPttMode: (enabled: boolean) => void;
+  onToggleDeafen: () => void;
+  onToggleMutePeer: (peerId: string) => void;
+  onOpenRangeArmory?: () => void;
+  onResetRangeTargets?: () => void;
+  onToggleRangeMoving?: () => void;
+  onToggleRangeAmmo?: () => void;
+  onToggleRangeDrill?: () => void;
+  onTeleportRangeZone?: (zone: 'bay' | 'killhouse' | 'armor' | 'sniper') => void;
 }
 
 function formatClock(seconds: number): string {
@@ -44,6 +62,7 @@ function formatClock(seconds: number): string {
 
 export const TacticalHud: React.FC<TacticalHudProps> = ({
   hud,
+  comms,
   showScoreboard,
   muted,
   isFullscreen = false,
@@ -57,6 +76,18 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
   onSelectSlot,
   onReviveZombie,
   onGiveUpLastStand,
+  onSetChatOpen,
+  onSendChat,
+  onToggleMic,
+  onSetPttMode,
+  onToggleDeafen,
+  onToggleMutePeer,
+  onOpenRangeArmory,
+  onResetRangeTargets,
+  onToggleRangeMoving,
+  onToggleRangeAmmo,
+  onToggleRangeDrill,
+  onTeleportRangeZone,
 }) => {
   const activeSpec = WEAPONS[hud.activeWeapon] || WEAPONS.m4a1;
   const activeState = hud.weaponStates[hud.activeWeapon] || {
@@ -549,7 +580,9 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
               {muted ? <VolumeX className="w-3.5 h-3.5 text-slate-400" /> : <Volume2 className="w-3.5 h-3.5 text-slate-300" />}
               <span>M Audio</span>
               <span aria-hidden="true">·</span>
-              <span>Tab Standings</span>
+              <span>Enter Chat</span>
+              <span aria-hidden="true">·</span>
+              <span>B Talk</span>
             </div>
           )}
         </div>
@@ -596,6 +629,114 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                 >
                   {hud.zombies.livesLeft}/{hud.zombies.maxLives}
                 </div>
+              </div>
+            </div>
+          ) : hud.matchMode === 'gun_range' && hud.rangeHud ? (
+            <div className="flex flex-col items-center gap-1.5">
+              <div className="flex items-center gap-2.5 sm:gap-4 bg-[#0b0f17]/92 border border-amber-500/45 rounded-lg px-3 py-1.5 sm:px-4 sm:py-2 shadow-lg">
+                <div className="text-left">
+                  <div className="text-[10px] font-mono text-amber-400 uppercase flex items-center gap-1">
+                    <Target className="w-3 h-3" />
+                    Accuracy
+                  </div>
+                  <div className="font-mono text-base sm:text-xl font-bold text-white tabular-nums">
+                    {hud.rangeHud.accuracyPct}%
+                  </div>
+                </div>
+                <div className="px-2.5 sm:px-3 border-x border-slate-700/80 text-center">
+                  {hud.rangeHud.drillActive ? (
+                    <>
+                      <div className="font-mono text-xs sm:text-base font-bold text-emerald-300 tabular-nums">
+                        DRILL {formatClock(hud.rangeHud.drillTimeLeft)}
+                      </div>
+                      <div className="text-[10px] font-mono text-amber-300 tabular-nums">
+                        Score {hud.rangeHud.drillScore} · Best {hud.rangeHud.drillBestScore}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="font-mono text-xs sm:text-sm font-bold text-slate-100 tabular-nums">
+                        {hud.rangeHud.hits} Hits · {hud.rangeHud.headshots} Crit
+                      </div>
+                      <div className="hidden sm:block text-[10px] text-slate-400 font-mono tabular-nums">
+                        {hud.rangeHud.lastHitDistanceM !== null
+                          ? `Last: ${hud.rangeHud.lastHitDistanceM}m · ${hud.rangeHud.lastHitDamage} DMG (${hud.rangeHud.lastHitZone?.toUpperCase()})`
+                          : `Best Drill: ${hud.rangeHud.drillBestScore}`}
+                      </div>
+                    </>
+                  )}
+                </div>
+                <div className="text-right">
+                  <div className="text-[10px] font-mono text-cyan-400 uppercase">Range</div>
+                  <div className="font-mono text-xs sm:text-sm font-bold text-white tabular-nums">
+                    {hud.rangeHud.targetsDown}/{hud.rangeHud.totalTargets} Down
+                  </div>
+                </div>
+              </div>
+
+              {/* Quick Range Action Strip (Clickable + Hotkeys) */}
+              <div className="flex flex-wrap items-center justify-center gap-1 pointer-events-auto text-[10px] font-mono">
+                <button
+                  type="button"
+                  onClick={() => onOpenRangeArmory?.()}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-[#0b0f17]/90 hover:bg-slate-800 border border-cyan-500/45 text-cyan-300 cursor-pointer"
+                >
+                  <Wrench className="w-3 h-3" />
+                  <span>[I] 50 Guns</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onToggleRangeDrill?.()}
+                  className={`flex items-center gap-1 px-2 py-1 rounded border cursor-pointer ${
+                    hud.rangeHud.drillActive
+                      ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                      : 'bg-[#0b0f17]/90 hover:bg-slate-800 border-amber-500/45 text-amber-300'
+                  }`}
+                >
+                  <Target className="w-3 h-3" />
+                  <span>{hud.rangeHud.drillActive ? '[J] Stop Drill' : '[J] 60s Drill'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onResetRangeTargets?.()}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-[#0b0f17]/90 hover:bg-slate-800 border border-slate-700 text-slate-200 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>[N] Reset</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onToggleRangeMoving?.()}
+                  className={`px-2 py-1 rounded border cursor-pointer ${
+                    hud.rangeHud.movingTargetsOn
+                      ? 'bg-sky-500/15 border-sky-400/60 text-sky-300'
+                      : 'bg-[#0b0f17]/90 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  [U] Move {hud.rangeHud.movingTargetsOn ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onToggleRangeAmmo?.()}
+                  className={`px-2 py-1 rounded border cursor-pointer ${
+                    hud.rangeHud.unlimitedAmmo
+                      ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-300'
+                      : 'bg-[#0b0f17]/90 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  [O] Inf Ammo {hud.rangeHud.unlimitedAmmo ? 'ON' : 'OFF'}
+                </button>
+                <span className="hidden md:inline-block mx-0.5 text-slate-600">|</span>
+                {(['bay', 'killhouse', 'armor', 'sniper'] as const).map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={() => onTeleportRangeZone?.(z)}
+                    className="hidden md:inline-flex px-2 py-1 rounded bg-[#0b0f17]/88 hover:bg-slate-800 border border-slate-700 text-slate-300 capitalize cursor-pointer"
+                  >
+                    {z === 'bay' ? 'Bay' : z === 'killhouse' ? 'CQB' : z === 'armor' ? 'Armor' : '150m'}
+                  </button>
+                ))}
               </div>
             </div>
           ) : hud.matchMode === 'gun_game' && hud.gunGame ? (
@@ -986,7 +1127,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
       )}
 
       {/* Click-to-Lock Hint (Desktop only) */}
-      {!isTouch && !hud.pointerLocked && hud.phase === 'playing' && !hud.arsenal.isOpen && (
+      {!isTouch && !hud.pointerLocked && hud.phase === 'playing' && !hud.arsenal.isOpen && !hud.chatOpen && (
         <div className="absolute top-28 left-1/2 -translate-x-1/2 pointer-events-auto">
           <button
             type="button"
@@ -997,6 +1138,20 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
           </button>
         </div>
       )}
+
+      {/* Live In-Match Chat & WebRTC Voice Activity Overlay */}
+      <MatchCommsOverlay
+        comms={comms}
+        chatOpen={hud.chatOpen}
+        matchMode={hud.matchMode}
+        isTouch={isTouch}
+        onSetChatOpen={onSetChatOpen}
+        onSendChat={onSendChat}
+        onToggleMic={onToggleMic}
+        onSetPttMode={onSetPttMode}
+        onToggleDeafen={onToggleDeafen}
+        onToggleMutePeer={onToggleMutePeer}
+      />
 
       {/* Bottom Status Layout: Compact Center Bar on Touch Devices vs Split Corners on Desktop */}
       {isTouch ? (
@@ -1523,7 +1678,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                 }}
               >
                 <span className="text-amber-300 font-semibold">Controls</span>
-                <span>WASD Move · Shift Sprint · LMB Fire · RMB Aim · R Reload · G Frag · E Mount/Vehicle · X Strike · Esc Pause</span>
+                <span>WASD Move · Shift Sprint · LMB Fire · RMB Aim · R Reload · G Frag · E Mount · Enter Chat · B Talk</span>
               </div>
             )}
         </>

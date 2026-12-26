@@ -12,8 +12,9 @@ import { MobileControls } from './components/MobileControls';
 import { TacticalHud } from './components/TacticalHud';
 import { FpsEngine } from './game/FpsEngine';
 import { MAPS } from './game/arena';
-import { getApiBaseUrl, getMultiplayerServerOverride } from './game/multiplayer';
+import { getApiBaseUrl, getMultiplayerServerOverride, MultiplayerClient } from './game/multiplayer';
 import {
+  ChatChannel,
   HudSnapshot,
   LobbyAdPerks,
   MatchConfig,
@@ -23,6 +24,7 @@ import {
 } from './game/types';
 import { WEAPONS } from './game/weapons';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
+import { CommsService, CommsSnapshot } from './services/commsService';
 import { pokiService } from './services/pokiSdk';
 
 const CONFIG_STORAGE_KEY = 'vanguard_arena_config_v3';
@@ -63,7 +65,8 @@ function loadInitialConfig(): MatchConfig {
       merged.matchMode !== 'tdm' &&
       merged.matchMode !== 'ffa' &&
       merged.matchMode !== 'gun_game' &&
-      merged.matchMode !== 'zombies'
+      merged.matchMode !== 'zombies' &&
+      merged.matchMode !== 'gun_range'
     ) {
       merged.matchMode = 'tdm';
     }
@@ -118,10 +121,24 @@ function loadInitialAccount(): PlayerAccount | null {
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<FpsEngine | null>(null);
+  const mpClientRef = useRef<MultiplayerClient | null>(null);
+  const commsServiceRef = useRef<CommsService | null>(null);
+
+  if (!mpClientRef.current) {
+    mpClientRef.current = new MultiplayerClient();
+  }
+  if (!commsServiceRef.current) {
+    commsServiceRef.current = new CommsService(mpClientRef.current);
+  }
 
   const [config, setConfig] = useState<MatchConfig>(loadInitialConfig);
   const configRef = useRef<MatchConfig>(config);
   configRef.current = config;
+
+  const [commsSnapshot, setCommsSnapshot] = useState<CommsSnapshot>(() =>
+    commsServiceRef.current!.getSnapshot()
+  );
+  const [commsChannelMode, setCommsChannelMode] = useState<'auto' | 'lounge'>('auto');
 
   const [account, setAccount] = useState<PlayerAccount | null>(() => {
     const existing = loadInitialAccount();
@@ -174,12 +191,20 @@ export default function App() {
       engineRef.current?.setAdMute(playing);
       engineRef.current?.setAdPaused(playing);
     });
+    const unsubComms = commsServiceRef.current?.subscribe((snap) => {
+      setCommsSnapshot(snap);
+    });
 
     let engine: FpsEngine | null = null;
     try {
-      engine = new FpsEngine(container, configRef.current, (snapshot) => {
-        setHud(snapshot);
-      });
+      engine = new FpsEngine(
+        container,
+        configRef.current,
+        (snapshot) => {
+          setHud(snapshot);
+        },
+        mpClientRef.current || undefined
+      );
       engineRef.current = engine;
       pokiService.gameLoadingFinished();
     } catch (err) {
@@ -189,9 +214,12 @@ export default function App() {
 
     return () => {
       unsubAd();
+      unsubComms?.();
       pokiService.setGameplayActive(false);
       engine?.dispose();
       engineRef.current = null;
+      commsServiceRef.current?.dispose();
+      mpClientRef.current?.disconnect();
     };
   }, []);
 
@@ -227,21 +255,39 @@ export default function App() {
     }
   }, []);
 
-  // Track Tab key for in-match scoreboard overlay
+  // Track Tab scoreboard and KeyB Push-to-Talk globally
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Tab') {
         e.preventDefault();
         setShowScoreboard(true);
+        return;
+      }
+      if (e.code === 'KeyB' && !e.repeat) {
+        const el = e.target as HTMLElement | null;
+        if (
+          el &&
+          (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT')
+        ) {
+          return;
+        }
+        commsServiceRef.current?.setPttActive(true);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.code === 'Tab') {
         e.preventDefault();
         setShowScoreboard(false);
+        return;
+      }
+      if (e.code === 'KeyB') {
+        commsServiceRef.current?.setPttActive(false);
       }
     };
-    const onBlur = () => setShowScoreboard(false);
+    const onBlur = () => {
+      setShowScoreboard(false);
+      commsServiceRef.current?.setPttActive(false);
+    };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
@@ -252,6 +298,27 @@ export default function App() {
       window.removeEventListener('blur', onBlur);
     };
   }, []);
+
+  // Keep Lobby text & voice comms synced with selected room or Global Lounge
+  useEffect(() => {
+    if (!hud || hud.phase !== 'lobby') return;
+    const targetRoom =
+      commsChannelMode === 'lounge' || config.mode !== 'multiplayer'
+        ? 'LOBBY-LOUNGE'
+        : config.roomId.trim() || 'alpha-1';
+    const timer = window.setTimeout(() => {
+      commsServiceRef.current?.connectLobbyComms(configRef.current, targetRoom);
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [
+    hud?.phase,
+    commsChannelMode,
+    config.mode,
+    config.roomId,
+    config.username,
+    config.playerTeam,
+    config.matchMode,
+  ]);
 
   const handleUpdateConfig = useCallback((next: Partial<MatchConfig>) => {
     const updated: MatchConfig = { ...configRef.current, ...next };
@@ -629,6 +696,69 @@ export default function App() {
     engineRef.current?.refillBeltsAtArsenal();
   }, []);
 
+  const handleOpenRangeArmory = useCallback(() => {
+    engineRef.current?.openRangeArmory();
+  }, []);
+
+  const handleResetRangeTargets = useCallback(() => {
+    engineRef.current?.resetRangeTargets();
+  }, []);
+
+  const handleToggleRangeMoving = useCallback(() => {
+    engineRef.current?.toggleRangeMovingTargets();
+  }, []);
+
+  const handleToggleRangeAmmo = useCallback(() => {
+    engineRef.current?.toggleRangeUnlimitedAmmo();
+  }, []);
+
+  const handleToggleRangeDrill = useCallback(() => {
+    engineRef.current?.toggleRangeDrill();
+  }, []);
+
+  const handleTeleportRangeZone = useCallback(
+    (zone: 'bay' | 'killhouse' | 'armor' | 'sniper') => {
+      engineRef.current?.teleportToRangeZone(zone);
+      engineRef.current?.resumeMatch();
+    },
+    []
+  );
+
+  const handleSendChat = useCallback((text: string, channel?: ChatChannel) => {
+    commsServiceRef.current?.sendChat(text, channel);
+  }, []);
+
+  const handleToggleMic = useCallback(() => {
+    void commsServiceRef.current?.toggleMic();
+  }, []);
+
+  const handleSetPttMode = useCallback((enabled: boolean) => {
+    commsServiceRef.current?.setPttMode(enabled);
+  }, []);
+
+  const handleSetPttActive = useCallback((active: boolean) => {
+    commsServiceRef.current?.setPttActive(active);
+  }, []);
+
+  const handleToggleDeafen = useCallback(() => {
+    commsServiceRef.current?.toggleDeafen();
+  }, []);
+
+  const handleToggleMutePeer = useCallback((peerId: string) => {
+    commsServiceRef.current?.toggleMutePeer(peerId);
+  }, []);
+
+  const handleClearUnread = useCallback(() => {
+    commsServiceRef.current?.clearUnread();
+  }, []);
+
+  const handleSetChatOpen = useCallback((open: boolean) => {
+    engineRef.current?.setChatOpen(open);
+    if (open) {
+      commsServiceRef.current?.clearUnread();
+    }
+  }, []);
+
   return (
     <div className="relative w-screen h-[100dvh] overflow-hidden bg-[#0a0d12]">
       {/* Dedicated isolated WebGL canvas mount */}
@@ -674,6 +804,7 @@ export default function App() {
       {hud && hud.phase === 'playing' && (
         <TacticalHud
           hud={hud}
+          comms={commsSnapshot}
           showScoreboard={showScoreboard}
           muted={config.muted}
           isFullscreen={isFullscreen}
@@ -687,6 +818,18 @@ export default function App() {
           onSelectSlot={handleSelectSlot}
           onReviveZombie={() => void handleWatchInMatchReward('revive_lives')}
           onGiveUpLastStand={handleCancelLastStand}
+          onSetChatOpen={handleSetChatOpen}
+          onSendChat={handleSendChat}
+          onToggleMic={handleToggleMic}
+          onSetPttMode={handleSetPttMode}
+          onToggleDeafen={handleToggleDeafen}
+          onToggleMutePeer={handleToggleMutePeer}
+          onOpenRangeArmory={handleOpenRangeArmory}
+          onResetRangeTargets={handleResetRangeTargets}
+          onToggleRangeMoving={handleToggleRangeMoving}
+          onToggleRangeAmmo={handleToggleRangeAmmo}
+          onToggleRangeDrill={handleToggleRangeDrill}
+          onTeleportRangeZone={handleTeleportRangeZone}
         />
       )}
 
@@ -700,6 +843,7 @@ export default function App() {
           dropsUsed={hud.adPerks.inMatchDropsUsed}
           dropsMax={hud.adPerks.inMatchDropsMax}
           adBusy={adBusy}
+          isGunRange={hud.matchMode === 'gun_range'}
           onEquipSlot={handleEquipArsenal}
           onRefillBelts={handleRefillBelts}
           onAdOrdnanceDrop={() => void handleWatchInMatchReward('heavy_ordnance')}
@@ -712,6 +856,16 @@ export default function App() {
           hud={hud}
           config={config}
           account={account}
+          comms={commsSnapshot}
+          commsChannel={commsChannelMode}
+          onChangeCommsChannel={setCommsChannelMode}
+          onSendChat={handleSendChat}
+          onToggleMic={handleToggleMic}
+          onSetPttMode={handleSetPttMode}
+          onSetPttActive={handleSetPttActive}
+          onToggleDeafen={handleToggleDeafen}
+          onToggleMutePeer={handleToggleMutePeer}
+          onClearUnread={handleClearUnread}
           inspecting3D={inspecting3D}
           onToggleInspect3D={() => {
             setInspecting3D((prev) => {
@@ -741,6 +895,8 @@ export default function App() {
           }
           onResumeMatch={handleResumeMatch}
           onReturnToLobby={handleReturnToLobby}
+          onOpenRangeArmory={handleOpenRangeArmory}
+          onTeleportRangeZone={handleTeleportRangeZone}
         />
       )}
 

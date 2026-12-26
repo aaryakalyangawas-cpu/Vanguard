@@ -97,9 +97,10 @@ export type MapId =
   | 'island'
   | 'killhouse'
   | 'metro'
-  | 'rooftop';
+  | 'rooftop'
+  | 'range';
 
-export type MatchMode = 'tdm' | 'ffa' | 'gun_game' | 'zombies';
+export type MatchMode = 'tdm' | 'ffa' | 'gun_game' | 'zombies' | 'gun_range';
 
 export type ZombieVariant = 'walker' | 'runner' | 'brute';
 
@@ -120,6 +121,7 @@ export interface MapInfo {
   description: string;
   zones: [string, string, string];
   infantryOnly?: boolean;
+  rangeOnly?: boolean;
 }
 
 export type Difficulty = 'recruit' | 'tactical' | 'veteran';
@@ -339,8 +341,60 @@ export interface ZombieHudState {
   lastStandTimer: number;
 }
 
+export type ChatChannel = 'room' | 'team' | 'lounge';
+
+export interface ChatMessage {
+  id: string;
+  roomId: string;
+  senderId: string;
+  senderName: string;
+  senderTeam: TeamId;
+  channel: ChatChannel;
+  text: string;
+  timestamp: number;
+  isSystem?: boolean;
+}
+
+export interface CommsPeerInfo {
+  id: string;
+  username: string;
+  team: TeamId;
+  inMatch: boolean;
+  micActive: boolean;
+}
+
+export interface RtcSignalMsg {
+  type: 'rtc_signal';
+  fromId: string;
+  targetId: string;
+  signalType: 'offer' | 'answer' | 'ice';
+  payload: unknown;
+}
+
+export interface RangeTargetHudState {
+  hits: number;
+  headshots: number;
+  shotsFired: number;
+  accuracyPct: number;
+  targetsDown: number;
+  totalTargets: number;
+  combo: number;
+  bestCombo: number;
+  lastHitDistanceM: number | null;
+  lastHitZone: 'head' | 'bullseye' | 'body' | null;
+  lastHitDamage: number;
+  lastHitTimeMs: number;
+  drillActive: boolean;
+  drillTimeLeft: number;
+  drillScore: number;
+  drillBestScore: number;
+  movingTargetsOn: boolean;
+  unlimitedAmmo: boolean;
+}
+
 export interface HudSnapshot {
   phase: GamePhase;
+  chatOpen: boolean;
   playerUsername: string;
   playerTeam: TeamId;
   mode: GameModeType;
@@ -390,6 +444,7 @@ export interface HudSnapshot {
   winnerName: string | null;
   gunGame: GunGameHudState | null;
   zombies: ZombieHudState | null;
+  rangeHud: RangeTargetHudState | null;
   adPerks: AdPerksHudState;
   pointerLocked: boolean;
   isTouchDevice: boolean;
